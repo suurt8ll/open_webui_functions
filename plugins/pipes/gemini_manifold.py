@@ -21,6 +21,7 @@ import fnmatch
 import importlib.metadata
 import io
 import json
+import math
 import mimetypes
 import re
 import sys
@@ -33,6 +34,7 @@ from typing import (
     Any,
     Final,
     Literal,
+    NamedTuple,
     cast,
     get_args,
     get_origin,
@@ -49,6 +51,7 @@ from aiocache.serializers import NullSerializer
 from fastapi import FastAPI, Request
 from fastapi.datastructures import State
 from loguru import logger
+from PIL import Image, ImageOps
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -617,6 +620,252 @@ class FilesAPIManager:
         raise FilesAPIError(f'File {file_name} did not become ACTIVE within {timeout} seconds.')
 
 
+# region Masked image editing
+
+
+class MaskedEditError(Exception):
+    """A masked edit the user asked for cannot be done. The message is meant for the user."""
+
+
+class ImageInput(NamedTuple):
+    """An image considered for a masked edit."""
+
+    key: str  # OWUI file id, or a synthetic key for images that have none.
+    name: str | None  # Original file name, used to recognize masks. None if unknown.
+    label: str  # How to refer to the image in messages to the user.
+    data: bytes
+    mime_type: str
+
+
+class MaskedEditPlan(NamedTuple):
+    mask: ImageInput
+    # None when only a mask was attached: the latest generated image is then edited.
+    base: ImageInput | None
+    # True if the user named the mask (by file name), False if it was recognized from its pixels.
+    explicit: bool
+
+
+class PreparedMaskedEdit(NamedTuple):
+    base_data: bytes
+    base_mime_type: str
+    mask_data: bytes  # Always a PNG.
+    original_size: tuple[int, int]  # EXIF-oriented size of the base image as attached.
+    size: tuple[int, int]  # Size of the base and mask that are sent.
+
+    def to_parts(self) -> list[types.Part]:
+        return [
+            types.Part(
+                inline_data=types.Blob(data=self.base_data, mime_type=self.base_mime_type),
+                image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.BASE_IMAGE),
+            ),
+            types.Part(
+                inline_data=types.Blob(data=self.mask_data, mime_type='image/png'),
+                image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.MASK),
+            ),
+        ]
+
+
+class MaskedEditPreparer:
+    """Finds and prepares hard mask-based edits (Nano Banana 3) from the images attached to a message.
+
+    The API takes one image tagged `BASE_IMAGE` and one binary PNG tagged `MASK` of the same EXIF-oriented size:
+    white mask pixels (> 127) may change, black pixels are kept. The base must be at least 512x512, fit the 2K
+    patch budget and be at most 8:1. Masks people draw rarely meet all of that (soft brush edges, transparency,
+    a different export size, JPEG), so they are normalized here instead of being rejected by the API.
+
+    Pure Pillow code without OWUI or network access, so it can be unit tested and run in a worker thread.
+    """
+
+    # Matches `mask.png`, `photo_mask.png` and `Mask-2.png`, but not `masked.png` or `damask.png`.
+    _MASK_NAME: Final = re.compile(r'(?<![a-z0-9])masks?(?![a-z0-9])')
+    MASK_THRESHOLD: Final = 127
+    MIN_SIDE: Final = 512
+    # The docs only say "the 2K patch budget"; 2048x2048 is the square 2K size.
+    MAX_PIXELS: Final = 2048 * 2048
+    MAX_ASPECT_RATIO: Final = 8.0
+    # A mask may be a different size than its base (it is scaled), but not a different shape.
+    ASPECT_TOLERANCE: Final = 0.01
+    # Recognizing a mask from its pixels: at most this share of pixels may be neither near-black nor near-white,
+    # which leaves room for anti-aliased brush edges.
+    MAX_GRAY_FRACTION: Final = 0.02
+    _ORIENTATION_TAG: Final = 0x0112
+    _TRANSPOSED_ORIENTATIONS: Final = frozenset({5, 6, 7, 8})  # EXIF orientations that swap width and height.
+    _PASSTHROUGH_MIME_TYPES: Final = frozenset({'image/png', 'image/jpeg', 'image/webp'})
+    _BINARY_LUT: Final = [0] * (MASK_THRESHOLD + 1) + [255] * (255 - MASK_THRESHOLD)
+
+    @classmethod
+    def is_mask_name(cls, name: str | None) -> bool:
+        return bool(name) and bool(cls._MASK_NAME.search(name.rsplit('.', 1)[0].lower()))
+
+    @classmethod
+    def find_plan(cls, images: list[ImageInput]) -> MaskedEditPlan | None:
+        """Picks the mask and the image it applies to, or returns None if `images` hold no mask.
+
+        An image named like a mask is always used as one, and problems with it raise MaskedEditError. Otherwise
+        an image only counts as a mask if it is black and white and exactly the size of another attached image.
+        """
+        named = [img for img in images if cls.is_mask_name(img.name)]
+        if len(named) > 1:
+            labels = ', '.join(img.label for img in named)
+            raise MaskedEditError(
+                f'Only one mask can be used per edit, but several attachments are named like one: {labels}.'
+            )
+        if named:
+            mask = named[0]
+            return MaskedEditPlan(mask=mask, base=cls._base_for_named_mask(mask, images), explicit=True)
+        return cls._plan_from_pixels(images)
+
+    @classmethod
+    def _base_for_named_mask(cls, mask: ImageInput, images: list[ImageInput]) -> ImageInput | None:
+        others = [img for img in images if img is not mask]
+        if len(others) <= 1:
+            # A single other image is the base even if its shape is off; `prepare` explains the mismatch.
+            return others[0] if others else None
+        mask_size = cls._oriented_size(mask)
+        for img in others:
+            try:
+                if cls._same_shape(cls._oriented_size(img), mask_size):
+                    return img
+            except MaskedEditError:
+                continue
+        raise MaskedEditError(
+            f'None of the attached images has the same shape as the mask {mask.label} '
+            f'({mask_size[0]}x{mask_size[1]}), so it is unclear which one to edit.'
+        )
+
+    @classmethod
+    def _plan_from_pixels(cls, images: list[ImageInput]) -> MaskedEditPlan | None:
+        if len(images) < 2:
+            return None
+        binary: list[tuple[ImageInput, tuple[int, int]]] = []
+        regular: list[tuple[ImageInput, tuple[int, int]]] = []
+        for img in images:
+            try:
+                pil, _ = cls._read(img, 'image')
+            except MaskedEditError:
+                continue
+            (binary if cls._looks_binary(pil) else regular).append((img, pil.size))
+        if len(binary) != 1:
+            return None
+        mask, mask_size = binary[0]
+        # Exact size, not just shape: masks drawn over a copy of the image keep its size, and requiring it makes
+        # mistaking an unrelated black-and-white image (e.g. a scanned page) for a mask unlikely.
+        base = next((img for img, size in regular if size == mask_size), None)
+        return MaskedEditPlan(mask=mask, base=base, explicit=False) if base else None
+
+    @classmethod
+    def prepare(cls, base: ImageInput, mask: ImageInput) -> PreparedMaskedEdit:
+        """Returns the base and a binary PNG mask of the same size, both within the API's input limits."""
+        base_pil, transposed = cls._read(base, 'image to edit')
+        mask_pil, _ = cls._read(mask, 'mask')
+        size = base_pil.size
+        width, height = size
+        if max(size) / min(size) > cls.MAX_ASPECT_RATIO:
+            raise MaskedEditError(
+                f'{base.label} is {width}x{height}, but masked edits support aspect ratios up to 8:1.'
+            )
+        if not cls._same_shape(mask_pil.size, size):
+            raise MaskedEditError(
+                f'The mask {mask.label} is {mask_pil.width}x{mask_pil.height}, but {base.label} is {width}x{height}. '
+                'Draw the mask over a copy of the image so that both have the same size.'
+            )
+
+        target = cls._target_size(size)
+        mask_pil = cls._to_binary_mask(mask_pil, target)
+        if mask_pil.getextrema()[1] == 0:
+            raise MaskedEditError(
+                f'The mask {mask.label} has no white area, so nothing would change. '
+                'Paint the area to change white and keep the rest black.'
+            )
+
+        if target != size:
+            base_pil = base_pil.resize(target, Image.Resampling.LANCZOS)
+        if transposed or target != size or base.mime_type not in cls._PASSTHROUGH_MIME_TYPES:
+            base_data, base_mime_type = cls._encode_base(base_pil, base.mime_type)
+        else:
+            base_data, base_mime_type = base.data, base.mime_type
+
+        mask_buffer = io.BytesIO()
+        mask_pil.save(mask_buffer, format='PNG')
+        return PreparedMaskedEdit(base_data, base_mime_type, mask_buffer.getvalue(), size, target)
+
+    @classmethod
+    def _read(cls, img: ImageInput, role: str) -> tuple[Image.Image, bool]:
+        """Decodes `img` with EXIF orientation applied. Returns the image and whether it was rotated or flipped."""
+        try:
+            with Image.open(io.BytesIO(img.data)) as pil:
+                pil.load()
+                orientation = pil.getexif().get(cls._ORIENTATION_TAG, 1)
+                return ImageOps.exif_transpose(pil), orientation not in (1, None)
+        except Exception as e:
+            raise MaskedEditError(f'Could not read the {role} {img.label}: {e}') from e
+
+    @classmethod
+    def _oriented_size(cls, img: ImageInput) -> tuple[int, int]:
+        """Reads the EXIF-oriented size from the image header without decoding the pixels."""
+        try:
+            with Image.open(io.BytesIO(img.data)) as pil:
+                width, height = pil.size
+                orientation = pil.getexif().get(cls._ORIENTATION_TAG, 1)
+        except Exception as e:
+            raise MaskedEditError(f'Could not read {img.label}: {e}') from e
+        return (height, width) if orientation in cls._TRANSPOSED_ORIENTATIONS else (width, height)
+
+    @classmethod
+    def _same_shape(cls, a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return abs((a[0] * b[1]) / (a[1] * b[0]) - 1) <= cls.ASPECT_TOLERANCE
+
+    @classmethod
+    def _target_size(cls, size: tuple[int, int]) -> tuple[int, int]:
+        """Scales `size`, keeping its shape, into the 512px minimum side and the 2K pixel budget."""
+        width, height = size
+        if width * height > cls.MAX_PIXELS:
+            scale = math.sqrt(cls.MAX_PIXELS / (width * height))
+            return max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
+        if min(size) < cls.MIN_SIDE:
+            scale = cls.MIN_SIDE / min(size)
+            return math.ceil(width * scale), math.ceil(height * scale)
+        return size
+
+    @staticmethod
+    def _to_gray(pil: Image.Image) -> Image.Image:
+        """Converts to grayscale; transparent pixels count as black, i.e. kept."""
+        if pil.mode in ('RGBA', 'LA', 'PA') or (pil.mode == 'P' and 'transparency' in pil.info):
+            rgba = pil.convert('RGBA')
+            pil = Image.alpha_composite(Image.new('RGBA', rgba.size, (0, 0, 0, 255)), rgba)
+        return pil.convert('L')
+
+    @classmethod
+    def _to_binary_mask(cls, pil: Image.Image, size: tuple[int, int]) -> Image.Image:
+        gray = cls._to_gray(pil)
+        if gray.size != size:
+            gray = gray.resize(size, Image.Resampling.BILINEAR)
+        return gray.point(cls._BINARY_LUT)
+
+    @classmethod
+    def _looks_binary(cls, pil: Image.Image) -> bool:
+        histogram = cls._to_gray(pil).histogram()
+        total = pil.width * pil.height
+        black, white = sum(histogram[:16]), sum(histogram[240:])
+        return black > 0 and white > 0 and total - black - white <= total * cls.MAX_GRAY_FRACTION
+
+    @staticmethod
+    def _encode_base(pil: Image.Image, mime_type: str) -> tuple[bytes, str]:
+        """Re-encodes a rotated or resized base: photos stay JPEG, everything else becomes a lossless PNG."""
+        buffer = io.BytesIO()
+        if mime_type == 'image/jpeg':
+            pil = pil if pil.mode in ('RGB', 'L') else pil.convert('RGB')
+            pil.save(buffer, format='JPEG', quality=95)
+            return buffer.getvalue(), 'image/jpeg'
+        if pil.mode not in ('1', 'L', 'LA', 'I', 'I;16', 'P', 'RGB', 'RGBA'):
+            pil = pil.convert('RGBA' if 'A' in pil.getbands() else 'RGB')
+        pil.save(buffer, format='PNG')
+        return buffer.getvalue(), 'image/png'
+
+
+# endregion Masked image editing
+
+
 class GeminiContentBuilder:
     """Builds a list of `google.genai.types.Content` objects from the OWUI's body payload."""
 
@@ -628,11 +877,16 @@ class GeminiContentBuilder:
         event_emitter: EventEmitter,
         options: ResolvedOptions,
         files_api_manager: FilesAPIManager,
+        masked_editing: bool = False,
     ):
         self.messages_body = messages_body
         self.upload_documents = (metadata_body.get('features', {}) or {}).get('upload_documents', False)
         # Identify if this is a background task (title/tags/etc) to optimize context.
         self.is_task = bool(metadata_body.get('task'))
+        # Whether the model supports hard mask-based edits (see `MaskedEditPreparer`). Task models never edit.
+        self.masked_editing = masked_editing and not self.is_task
+        # A mask attached without the image it applies to; it is applied to the latest generated image.
+        self._lone_mask: ImageInput | None = None
         self.event_emitter = event_emitter
         self.options = options
         self.files_api_manager = files_api_manager
@@ -683,11 +937,17 @@ class GeminiContentBuilder:
         for i, res in enumerate(results):
             if isinstance(res, types.Content):
                 contents.append(res)
+            elif isinstance(res, MaskedEditError):
+                # Stop instead of dropping the message: an unmasked edit is not what the user asked for.
+                raise res
             elif isinstance(res, Exception):
                 log.error(
                     f'An error occurred while processing message {i} concurrently.',
                     payload=res,
                 )
+
+        if self._lone_mask:
+            await self._apply_lone_mask(contents, self._lone_mask)
         return contents
 
     def _retrieve_previous_usage_data(self) -> tuple[int | None, float | None]:
@@ -889,84 +1149,230 @@ class GeminiContentBuilder:
         message: UserMessage,
         status_queue: asyncio.Queue,
     ) -> list[types.Part]:
-        user_parts: list[types.Part] = []
-        db_files_processed = False
+        # Attachments are stored in the DB in normal chats. Temporary chats have no DB entry, so their images
+        # only exist in the payload content.
+        files: list[FileAttachmentTD] = (self.messages_db[i].get('files') or []) if self.messages_db else []
+        content_list = self._get_user_content_list(i, message)
 
-        # PATH 1: Database is available (Normal Chat).
-        if self.messages_db:
-            message_db = self.messages_db[i]
-            files: list[FileAttachmentTD] = message_db.get('files', [])
+        # A masked edit sends its base image and mask as tagged parts in place of the plain attachments.
+        user_parts, consumed_keys = await self._prepare_masked_edit(i, files, content_list)
+        user_parts += await self._parts_from_db_files(i, files, consumed_keys, status_queue)
+        if content_list is not None:
+            include_payload_images = not files
+            user_parts += await self._parts_from_user_content(
+                content_list, include_payload_images, consumed_keys, status_queue
+            )
+        return user_parts
 
-            if files:
-                db_files_processed = True
-                upload_tasks = []
-
-                for file in files:
-                    content_type = file.get('content_type', '')
-                    # MIME types for images always start with 'image/' (e.g., image/png, image/jpeg)
-                    is_image = content_type.startswith('image/')
-
-                    # Optimization: Task models (titles, tags, etc.) skip heavy documents
-                    # but keep images as they provide high context value for low token cost.
-                    should_include = is_image or (self.upload_documents and not self.is_task)
-
-                    if not should_include:
-                        log.debug(
-                            f"Skipping {content_type} '{file.get('id')}' "
-                            f'(is_task={self.is_task}, upload_documents={self.upload_documents})'
-                        )
-                        continue
-
-                    # We always use the internal API endpoint to fetch file content from the DB.
-                    # Even for images, the 'url' field in the attachment object is often
-                    # just the UUID, which isn't fetchable on its own.
-                    if file_id := file.get('id'):
-                        uri = f'/api/v1/files/{file_id}/content'
-                        upload_tasks.append(self._genai_part_from_uri(uri, status_queue))
-                    else:
-                        _log_and_toast(
-                            self.event_emitter,
-                            f'Encountered a malformed file object in message #{i + 1} '
-                            "without an ID; it will not be injected into the model's context.",
-                            'warning',
-                        )
-
-                if upload_tasks:
-                    log.info(f'Processing {len(upload_tasks)} file(s) from database.')
-                    results = await asyncio.gather(*upload_tasks)
-                    user_parts.extend(part for part in results if part)
-
-        # Now, process the content from the message payload.
+    def _get_user_content_list(self, i: int, message: UserMessage) -> list[Content] | None:
         user_content = message.get('content')
         if isinstance(user_content, str):
-            user_content_list: list[Content] = [{'type': 'text', 'text': user_content}]
-        elif isinstance(user_content, list):
-            user_content_list = user_content
-        else:
-            _log_and_toast(
-                self.event_emitter,
-                f'Message #{i + 1} has invalid content (not a string or list); skipping the malformed content.',
-                'warning',
-            )
-            return user_parts
+            return [{'type': 'text', 'text': user_content}]
+        if isinstance(user_content, list):
+            return user_content
+        _log_and_toast(
+            self.event_emitter,
+            f'Message #{i + 1} has invalid content (not a string or list); skipping the malformed content.',
+            'warning',
+        )
+        return None
 
-        for c in user_content_list:
+    async def _parts_from_db_files(
+        self,
+        i: int,
+        files: list[FileAttachmentTD],
+        consumed_keys: set[str],
+        status_queue: asyncio.Queue,
+    ) -> list[types.Part]:
+        upload_tasks = []
+        for file in files:
+            content_type = file.get('content_type', '')
+            # MIME types for images always start with 'image/' (e.g., image/png, image/jpeg)
+            is_image = content_type.startswith('image/')
+
+            # Optimization: Task models (titles, tags, etc.) skip heavy documents
+            # but keep images as they provide high context value for low token cost.
+            should_include = is_image or (self.upload_documents and not self.is_task)
+
+            if not should_include:
+                log.debug(
+                    f"Skipping {content_type} '{file.get('id')}' "
+                    f'(is_task={self.is_task}, upload_documents={self.upload_documents})'
+                )
+                continue
+            if file.get('id') in consumed_keys:
+                continue  # Already sent as part of a masked edit, or a mask left out of history.
+
+            # We always use the internal API endpoint to fetch file content from the DB.
+            # Even for images, the 'url' field in the attachment object is often
+            # just the UUID, which isn't fetchable on its own.
+            if file_id := file.get('id'):
+                uri = f'/api/v1/files/{file_id}/content'
+                upload_tasks.append(self._genai_part_from_uri(uri, status_queue))
+            else:
+                _log_and_toast(
+                    self.event_emitter,
+                    f'Encountered a malformed file object in message #{i + 1} '
+                    "without an ID; it will not be injected into the model's context.",
+                    'warning',
+                )
+
+        if not upload_tasks:
+            return []
+        log.info(f'Processing {len(upload_tasks)} file(s) from database.')
+        results = await asyncio.gather(*upload_tasks)
+        return [part for part in results if part]
+
+    async def _parts_from_user_content(
+        self,
+        content_list: list[Content],
+        include_images: bool,
+        consumed_keys: set[str],
+        status_queue: asyncio.Queue,
+    ) -> list[types.Part]:
+        parts: list[types.Part] = []
+        for idx, c in enumerate(content_list):
             c_type = c.get('type')
             if c_type == 'text':
                 c = cast('TextContent', c)
                 if c_text := c.get('text'):
-                    user_parts.extend(await self._genai_parts_from_text(c_text, status_queue))
+                    parts.extend(await self._genai_parts_from_text(c_text, status_queue))
 
-            # PATH 2: Temporary Chat Image Handling.
+            # Temporary Chat Image Handling (normal chats send the same images as DB files).
             # FIXME: this puts images to the end of the message, see if it matters where they are.
-            elif c_type == 'image_url' and not db_files_processed:
+            elif c_type == 'image_url' and include_images and self._payload_image_key(idx) not in consumed_keys:
                 log.info('Processing image from payload (temporary chat mode).')
                 c = cast('ImageContent', c)
                 if uri := c.get('image_url', {}).get('url'):
                     if part := await self._genai_part_from_uri(uri, status_queue):
-                        user_parts.append(part)
+                        parts.append(part)
+        return parts
 
-        return user_parts
+    # region Masked editing
+
+    @staticmethod
+    def _payload_image_key(index: int) -> str:
+        return f'payload-image-{index}'
+
+    @staticmethod
+    def _attachment_name(file: FileAttachmentTD) -> str | None:
+        return file.get('name') or (file.get('file') or {}).get('filename')
+
+    async def _prepare_masked_edit(
+        self, i: int, files: list[FileAttachmentTD], content_list: list[Content] | None
+    ) -> tuple[list[types.Part], set[str]]:
+        """Returns the tagged parts of a masked edit and the keys of the attachments they replace.
+
+        Only the latest message is edited. A mask in an earlier message only made sense for that edit; resent as
+        a plain image it would read as a reference picture, so it is left out.
+        """
+        if not self.masked_editing:
+            return [], set()
+        if i != len(self.messages_body) - 1:
+            return [], {
+                file['id']
+                for file in files
+                if file.get('id') and MaskedEditPreparer.is_mask_name(self._attachment_name(file))
+            }
+
+        images = await self._collect_images(files, content_list)
+        plan = await asyncio.to_thread(MaskedEditPreparer.find_plan, images) if images else None
+        if plan is None:
+            return [], set()
+        if plan.base is None:
+            self._lone_mask = plan.mask
+            return [], {plan.mask.key}
+        prepared = await self._prepare_masked_edit_plan(plan)
+        if prepared is None:
+            return [], set()
+        return prepared.to_parts(), {plan.base.key, plan.mask.key}
+
+    async def _collect_images(
+        self, files: list[FileAttachmentTD], content_list: list[Content] | None
+    ) -> list[ImageInput]:
+        """Loads the images of a message, or returns [] early if they cannot contain a masked edit."""
+        if files:
+            image_files = [f for f in files if f.get('id') and (f.get('content_type') or '').startswith('image/')]
+            named_mask = any(MaskedEditPreparer.is_mask_name(self._attachment_name(f)) for f in image_files)
+            if len(image_files) < 2 and not named_mask:
+                return []
+            results = await asyncio.gather(*(self._get_file_data(f['id']) for f in image_files))
+            images = []
+            for n, (file, (data, mime_type)) in enumerate(zip(image_files, results), start=1):
+                name = self._attachment_name(file)
+                if data and mime_type:
+                    label = f"'{name}'" if name else f'attached image {n}'
+                    images.append(ImageInput(file['id'], name, label, data, mime_type))
+            return images
+
+        # Temporary chats: images are data URIs in the payload and have no file names.
+        images = []
+        for idx, c in enumerate(content_list or []):
+            uri = cast('ImageContent', c).get('image_url', {}).get('url', '') if c.get('type') == 'image_url' else ''
+            if decoded := self._decode_image_data_uri(uri):
+                label = f'attached image {len(images) + 1}'
+                images.append(ImageInput(self._payload_image_key(idx), None, label, *decoded))
+        return images if len(images) >= 2 else []
+
+    async def _prepare_masked_edit_plan(self, plan: MaskedEditPlan) -> PreparedMaskedEdit | None:
+        """Prepares `plan`. A mask recognized only from its pixels that turns out unusable is sent as a plain image."""
+        assert plan.base is not None
+        try:
+            prepared = await asyncio.to_thread(MaskedEditPreparer.prepare, plan.base, plan.mask)
+        except MaskedEditError as e:
+            if plan.explicit:
+                raise
+            log.info(f'{plan.mask.label} looks like a mask but cannot be used as one, sending it as is: {e}')
+            return None
+
+        if plan.explicit:
+            msg = f'Masked edit: only the white area of the mask {plan.mask.label} can change in {plan.base.label}.'
+        else:
+            msg = (
+                f'{plan.mask.label} is black and white and the size of {plan.base.label}, so it is used as an edit '
+                'mask: only its white area can change.'
+            )
+        if prepared.size != prepared.original_size:
+            (w, h), (new_w, new_h) = prepared.original_size, prepared.size
+            msg += f" The image was resized from {w}x{h} to {new_w}x{new_h} to fit the model's input limits."
+        _log_and_toast(self.event_emitter, msg, 'info')
+        return prepared
+
+    async def _apply_lone_mask(self, contents: list[types.Content], mask: ImageInput) -> None:
+        """Applies a mask that was attached on its own to the latest generated image."""
+        base = self._latest_generated_image(contents)
+        if base is None:
+            raise MaskedEditError(
+                f'{mask.label} is named like an edit mask, but there is no image to apply it to. Attach the image '
+                'to edit together with the mask, or rename the file if it is not a mask.'
+            )
+        if not contents or contents[-1].role != 'user':
+            raise MaskedEditError(f'Could not add the mask {mask.label} to your message.')
+        prepared = await self._prepare_masked_edit_plan(MaskedEditPlan(mask=mask, base=base, explicit=True))
+        assert prepared is not None  # Explicit plans raise instead of returning None.
+        contents[-1].parts = prepared.to_parts() + list(contents[-1].parts or [])
+
+    @staticmethod
+    def _latest_generated_image(contents: list[types.Content]) -> ImageInput | None:
+        for content in reversed(contents):
+            if content.role != 'model':
+                continue
+            for part in reversed(content.parts or []):
+                blob = part.inline_data
+                if blob and blob.data and (blob.mime_type or '').startswith('image/') and not part.thought:
+                    return ImageInput(
+                        'latest-generated-image', None, 'the latest generated image', blob.data, blob.mime_type
+                    )
+        return None
+
+    @staticmethod
+    def _decode_image_data_uri(uri: str) -> tuple[bytes, str] | None:
+        """Returns the bytes and MIME type of a base64 `data:image/...` URI, or None for anything else."""
+        if not (match := re.match(r'data:(image/\w+);base64,(.+)', uri)):
+            return None
+        return base64.b64decode(match.group(2)), match.group(1)
+
+    # endregion Masked editing
 
     async def _rehydrate_assistant_parts(
         self,
@@ -1175,11 +1581,9 @@ class GeminiContentBuilder:
 
             # Step 1: Extract bytes and mime_type from the URI if applicable
             if uri.startswith('data:image'):
-                match = re.match(r'data:(image/\w+);base64,(.+)', uri)
-                if not match:
+                if not (decoded := self._decode_image_data_uri(uri)):
                     raise ValueError('Invalid data URI for image.')
-                mime_type, base64_data = match.group(1), match.group(2)
-                file_bytes = base64.b64decode(base64_data)
+                file_bytes, mime_type = decoded
             elif uri.startswith('/api/v1/files/'):
                 log.info(f'Processing local API file URI: {uri}')
                 file_id = uri.split('/')[4]
@@ -2882,6 +3286,8 @@ class Pipe:
             event_emitter=event_emitter,
         )
 
+        model_id = __metadata__.get('canonical_model_id', '')
+
         # 3. Content Builder (Re-uploads files if client changed)
         builder = GeminiContentBuilder(
             messages_body=body.get('messages'),
@@ -2890,6 +3296,7 @@ class Pipe:
             event_emitter=event_emitter,
             options=options,
             files_api_manager=files_api_manager,
+            masked_editing=self._get_image_generation_config(model_id, model_config).get('masked_editing') is True,
         )
 
         event_emitter.emit_status('Preparing request...')
@@ -2900,8 +3307,6 @@ class Pipe:
             body, __metadata__, options, model_config, event_emitter
         )
         gen_content_conf.system_instruction = builder.system_prompt
-
-        model_id = __metadata__.get('canonical_model_id', '')
 
         # Check for image/system prompt compatibility
         is_image_model = self._is_image_model(model_id, model_config)

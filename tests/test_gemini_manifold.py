@@ -1,3 +1,5 @@
+import base64
+import io
 import sys
 from pathlib import Path
 from typing import cast
@@ -7,6 +9,7 @@ import pytest
 import pytest_asyncio
 import yaml
 from aiocache.base import BaseCache
+from PIL import Image
 
 # --- Mock problematic Open WebUI modules BEFORE they are imported by your plugin ---
 mock_chats_module = MagicMock()
@@ -45,6 +48,10 @@ from plugins.filters.gemini_manifold_companion import (
 )
 from plugins.pipes.gemini_manifold import (
     GeminiContentBuilder,
+    ImageInput,
+    MaskedEditError,
+    MaskedEditPlan,
+    MaskedEditPreparer,
     Pipe,
     _resolve_options,
 )  # gemini_types is google.genai.types
@@ -1144,6 +1151,366 @@ def test_needs_non_streaming_call(is_image_model, resolution, expected):
 
 
 # endregion Test image generation config (Nano Banana 3)
+
+
+# region Test masked editing (Nano Banana 3)
+def _encode(img: Image.Image, fmt: str = 'PNG', **save_kwargs) -> bytes:
+    buffer = io.BytesIO()
+    img.save(buffer, format=fmt, **save_kwargs)
+    return buffer.getvalue()
+
+
+def _photo(size: tuple[int, int]) -> Image.Image:
+    """A noisy RGB image: plenty of mid-gray pixels, so it never looks like a mask."""
+    return Image.effect_noise(size, 64).convert('RGB')
+
+
+def _mask(size: tuple[int, int], box: tuple[int, int, int, int] | None = (10, 10, 100, 100)) -> Image.Image:
+    img = Image.new('L', size, 0)
+    if box:
+        img.paste(255, box)
+    return img
+
+
+def _image(key: str, name: str | None, data: bytes, mime_type: str = 'image/png') -> ImageInput:
+    return ImageInput(key, name, f"'{name or key}'", data, mime_type)
+
+
+def _decode(data: bytes) -> Image.Image:
+    return Image.open(io.BytesIO(data))
+
+
+@pytest.mark.parametrize(
+    'name, expected',
+    [
+        ('mask.png', True),
+        ('photo_mask.png', True),
+        ('Mask-2.PNG', True),
+        ('inpaint masks.png', True),
+        ('photo.mask.png', True),
+        ('masked_photo.png', False),
+        ('damask.png', False),
+        ('photo.png', False),
+        (None, False),
+    ],
+)
+def test_is_mask_name(name, expected):
+    assert MaskedEditPreparer.is_mask_name(name) is expected
+
+
+def test_prepare_passes_base_through_and_binarizes_mask():
+    base_bytes = _encode(_photo((1000, 800)), 'JPEG')
+    # A soft-edged mask exported at half size: it is scaled up and made strictly binary.
+    soft_mask = _mask((500, 400), (50, 50, 200, 200)).resize((250, 200)).resize((500, 400), Image.Resampling.BILINEAR)
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'photo.jpg', base_bytes, 'image/jpeg'), _image('m', 'mask.png', _encode(soft_mask))
+    )
+    assert prepared.base_data == base_bytes  # Within limits and not rotated: sent untouched.
+    assert prepared.base_mime_type == 'image/jpeg'
+    assert prepared.size == prepared.original_size == (1000, 800)
+    mask = _decode(prepared.mask_data)
+    assert mask.format == 'PNG'
+    assert mask.size == (1000, 800)
+    assert set(mask.getdata()) == {0, 255}
+
+
+def test_prepare_treats_transparent_mask_pixels_as_kept():
+    """White strokes on a transparent layer: only the strokes are editable."""
+    rgba = Image.new('RGBA', (600, 600), (255, 255, 255, 0))
+    rgba.paste((255, 255, 255, 255), (0, 0, 60, 60))
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'photo.png', _encode(_photo((600, 600)))), _image('m', 'mask.png', _encode(rgba))
+    )
+    mask = _decode(prepared.mask_data)
+    assert mask.getpixel((5, 5)) == 255
+    assert mask.getpixel((300, 300)) == 0
+
+
+@pytest.mark.parametrize(
+    'base_size, expected_size',
+    [
+        ((3000, 3000), (2048, 2048)),  # Over the 2K pixel budget.
+        ((300, 200), (768, 512)),  # Under the 512px minimum side.
+    ],
+)
+def test_prepare_scales_base_and_mask_into_limits(base_size, expected_size):
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'photo.jpg', _encode(_photo(base_size), 'JPEG'), 'image/jpeg'),
+        _image('m', 'mask.png', _encode(_mask(base_size, (0, 0, 150, 150)))),
+    )
+    assert prepared.original_size == base_size
+    assert prepared.size == expected_size
+    assert _decode(prepared.base_data).size == expected_size
+    assert prepared.base_mime_type == 'image/jpeg'
+    assert _decode(prepared.mask_data).size == expected_size
+
+
+def test_prepare_applies_exif_orientation_to_base():
+    exif = Image.Exif()
+    exif[0x0112] = 6  # Rotated 90 degrees: stored 800x600, displayed 600x800.
+    base_bytes = _encode(_photo((800, 600)), 'JPEG', exif=exif)
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'camera.jpg', base_bytes, 'image/jpeg'), _image('m', 'mask.png', _encode(_mask((600, 800))))
+    )
+    assert prepared.size == (600, 800)
+    base = _decode(prepared.base_data)
+    assert base.size == (600, 800)
+    assert base.getexif().get(0x0112) is None  # Re-encoded upright, so the server cannot rotate it again.
+
+
+@pytest.mark.parametrize(
+    'base_size, mask, error',
+    [
+        ((800, 600), _mask((800, 600), None), 'no white area'),
+        ((800, 600), _mask((600, 600)), 'same size'),
+        ((4500, 500), _mask((4500, 500)), '8:1'),
+    ],
+)
+def test_prepare_rejects_unusable_masks(base_size, mask, error):
+    with pytest.raises(MaskedEditError, match=error):
+        MaskedEditPreparer.prepare(
+            _image('b', 'photo.png', _encode(_photo(base_size))), _image('m', 'mask.png', _encode(mask))
+        )
+
+
+def test_find_plan_named_mask_with_one_other_image():
+    photo = _image('p', 'photo.png', _encode(_photo((800, 600))))
+    mask = _image('m', 'mask.png', _encode(_mask((800, 600))))
+    assert MaskedEditPreparer.find_plan([mask, photo]) == MaskedEditPlan(mask=mask, base=photo, explicit=True)
+
+
+def test_find_plan_named_mask_alone_has_no_base():
+    mask = _image('m', 'mask.png', _encode(_mask((800, 600))))
+    assert MaskedEditPreparer.find_plan([mask]) == MaskedEditPlan(mask=mask, base=None, explicit=True)
+
+
+def test_find_plan_named_mask_picks_base_with_matching_shape():
+    square = _image('s', 'square.png', _encode(_photo((700, 700))))
+    wide = _image('w', 'wide.png', _encode(_photo((1600, 1200))))
+    mask = _image('m', 'mask.png', _encode(_mask((800, 600))))
+    plan = MaskedEditPreparer.find_plan([square, mask, wide])
+    assert plan is not None and plan.base == wide
+
+
+def test_find_plan_named_mask_without_matching_base_raises():
+    images = [
+        _image('a', 'a.png', _encode(_photo((700, 700)))),
+        _image('b', 'b.png', _encode(_photo((700, 700)))),
+        _image('m', 'mask.png', _encode(_mask((800, 600)))),
+    ]
+    with pytest.raises(MaskedEditError, match='same shape'):
+        MaskedEditPreparer.find_plan(images)
+
+
+def test_find_plan_rejects_two_named_masks():
+    masks = [_image(key, f'{key}_mask.png', _encode(_mask((800, 600)))) for key in ('a', 'b')]
+    with pytest.raises(MaskedEditError, match='Only one mask'):
+        MaskedEditPreparer.find_plan(masks)
+
+
+def test_find_plan_recognizes_unnamed_mask_from_pixels():
+    photo = _image('p', None, _encode(_photo((800, 600))))
+    mask = _image('m', None, _encode(_mask((800, 600))))
+    assert MaskedEditPreparer.find_plan([photo, mask]) == MaskedEditPlan(mask=mask, base=photo, explicit=False)
+
+
+@pytest.mark.parametrize(
+    'images',
+    [
+        # Black and white, but a different size than the photo.
+        [_encode(_photo((800, 600))), _encode(_mask((400, 300)))],
+        # Two black-and-white images: ambiguous.
+        [_encode(_photo((800, 600))), _encode(_mask((800, 600))), _encode(_mask((800, 600), (0, 0, 5, 5)))],
+        # Only photos.
+        [_encode(_photo((800, 600))), _encode(_photo((800, 600)))],
+        # A single image.
+        [_encode(_mask((800, 600)))],
+    ],
+)
+def test_find_plan_ignores_unnamed_images_that_are_not_clearly_a_mask(images):
+    assert MaskedEditPreparer.find_plan([_image(str(n), None, data) for n, data in enumerate(images)]) is None
+
+
+def _masked_builder(pipe: Pipe, messages_body: list, chat_id: str = 'test_chat_id', masked_editing: bool = True):
+    event_emitter = MagicMock(spec=EventEmitter)
+    files_api_manager = AsyncMock()
+    files_api_manager.client.vertexai = False
+    mock_misc_module.pop_system_message.return_value = (None, messages_body)
+    builder = GeminiContentBuilder(
+        messages_body=messages_body,  # type: ignore
+        metadata_body={'chat_id': chat_id, 'features': {}},  # type: ignore
+        user_data={'id': 'test_user_id', 'email': 'test@example.com', 'name': 'Test User', 'role': 'user'},  # type: ignore
+        event_emitter=event_emitter,
+        options=pipe.valves,
+        files_api_manager=files_api_manager,
+        masked_editing=masked_editing,
+    )
+    return builder, event_emitter, files_api_manager
+
+
+def _chat_with_messages(*messages: dict) -> MagicMock:
+    """A DB chat whose history is `messages`, linked in order."""
+    history, parent = {}, None
+    for n, message in enumerate(messages):
+        history[f'msg-{n}'] = {'id': f'msg-{n}', 'parentId': parent, **message}
+        parent = f'msg-{n}'
+    chat = MagicMock()
+    chat.chat = {'history': {'currentId': parent, 'messages': history}}
+    return chat
+
+
+def _image_file(file_id: str, name: str) -> dict:
+    return {'id': file_id, 'type': 'image', 'name': name, 'content_type': 'image/png'}
+
+
+@pytest.mark.asyncio
+async def test_builder_sends_named_mask_as_tagged_parts(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    file_data = {'photo-id': _encode(_photo((800, 600))), 'mask-id': _encode(_mask((800, 600)))}
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+    messages_body = [{'role': 'user', 'content': 'Replace the masked area with a window.'}]
+    mock_chats_module.Chats.get_chat_by_id_and_user_id.return_value = _chat_with_messages(
+        {'role': 'user', 'content': messages_body[0]['content'], 'files': files}
+    )
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, messages_body)
+
+    with patch.object(
+        GeminiContentBuilder,
+        '_get_file_data',
+        AsyncMock(side_effect=lambda file_id: (file_data[file_id], 'image/png')),
+    ):
+        contents = await builder.build_contents()
+
+    parts = contents[0].parts
+    assert [p.image_metadata.reference_type if p.image_metadata else None for p in parts] == [
+        gemini_types.ImageReferenceType.BASE_IMAGE,
+        gemini_types.ImageReferenceType.MASK,
+        None,
+    ]
+    assert parts[0].inline_data.data == file_data['photo-id']
+    assert parts[2].text == messages_body[0]['content']
+    # The images are not also sent as plain attachments.
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    event_emitter.emit_toast.assert_called_once()
+    assert event_emitter.emit_toast.call_args.args[1] == 'info'
+
+
+@pytest.mark.asyncio
+async def test_builder_stops_on_unusable_named_mask(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    file_data = {'photo-id': _encode(_photo((800, 600))), 'mask-id': _encode(_mask((800, 600), None))}
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+    messages_body = [{'role': 'user', 'content': 'Edit it.'}]
+    mock_chats_module.Chats.get_chat_by_id_and_user_id.return_value = _chat_with_messages(
+        {'role': 'user', 'content': 'Edit it.', 'files': files}
+    )
+    builder, _, _ = _masked_builder(pipe, messages_body)
+
+    with patch.object(
+        GeminiContentBuilder,
+        '_get_file_data',
+        AsyncMock(side_effect=lambda file_id: (file_data[file_id], 'image/png')),
+    ):
+        with pytest.raises(MaskedEditError, match='no white area'):
+            await builder.build_contents()
+
+
+@pytest.mark.asyncio
+async def test_builder_ignores_masks_for_models_without_masked_editing(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+    builder, _, _ = _masked_builder(pipe, [{'role': 'user', 'content': 'Edit it.'}], masked_editing=False)
+
+    with patch.object(GeminiContentBuilder, '_get_file_data', AsyncMock()) as get_file_data:
+        parts, consumed = await builder._prepare_masked_edit(0, files, None)  # type: ignore[arg-type]
+    assert (parts, consumed) == ([], set())
+    get_file_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_builder_leaves_masks_out_of_earlier_messages(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    messages_body = [
+        {'role': 'user', 'content': 'Edit it.'},
+        {'role': 'assistant', 'content': 'Done.'},
+        {'role': 'user', 'content': 'Now make it darker.'},
+    ]
+    builder, _, _ = _masked_builder(pipe, messages_body)
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+
+    parts, consumed = await builder._prepare_masked_edit(0, files, None)  # type: ignore[arg-type]
+    assert parts == []
+    assert consumed == {'mask-id'}
+
+
+@pytest.mark.asyncio
+async def test_builder_recognizes_mask_in_temporary_chat(pipe_instance_fixture):
+    """Temporary chats have no DB files or names: the mask is recognized from its pixels."""
+    pipe, _ = pipe_instance_fixture
+
+    def data_uri(data: bytes) -> str:
+        return f'data:image/png;base64,{base64.b64encode(data).decode()}'
+
+    photo = _encode(_photo((800, 600)))
+    messages_body = [
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'image_url', 'image_url': {'url': data_uri(photo)}},
+                {'type': 'image_url', 'image_url': {'url': data_uri(_encode(_mask((800, 600))))}},
+                {'type': 'text', 'text': 'Add a cat here.'},
+            ],
+        }
+    ]
+    builder, _, files_api_manager = _masked_builder(pipe, messages_body, chat_id='local:temp')
+
+    contents = await builder.build_contents()
+
+    parts = contents[0].parts
+    assert parts[0].image_metadata.reference_type == gemini_types.ImageReferenceType.BASE_IMAGE
+    assert parts[0].inline_data.data == photo
+    assert parts[1].image_metadata.reference_type == gemini_types.ImageReferenceType.MASK
+    assert [p.text for p in parts[2:]] == ['Add a cat here.']
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_builder_applies_lone_mask_to_latest_generated_image(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    builder, _, _ = _masked_builder(pipe, [{'role': 'user', 'content': 'Make the sky purple.'}])
+    generated = _encode(_photo((1024, 768)), 'JPEG')
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='A city at dusk.')]),
+        gemini_types.Content(
+            role='model',
+            parts=[
+                gemini_types.Part.from_text(text='Here it is.'),
+                gemini_types.Part.from_bytes(data=generated, mime_type='image/jpeg'),
+            ],
+        ),
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='Make the sky purple.')]),
+    ]
+    mask = _image('mask-id', 'mask.png', _encode(_mask((1024, 768))))
+
+    await builder._apply_lone_mask(contents, mask)
+
+    parts = contents[-1].parts
+    assert parts[0].image_metadata.reference_type == gemini_types.ImageReferenceType.BASE_IMAGE
+    assert parts[0].inline_data.data == generated
+    assert parts[1].image_metadata.reference_type == gemini_types.ImageReferenceType.MASK
+    assert parts[2].text == 'Make the sky purple.'
+
+
+@pytest.mark.asyncio
+async def test_builder_lone_mask_without_generated_image_raises(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    builder, _, _ = _masked_builder(pipe, [{'role': 'user', 'content': 'Edit.'}])
+    contents = [gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='Edit.')])]
+    with pytest.raises(MaskedEditError, match='no image to apply it to'):
+        await builder._apply_lone_mask(contents, _image('m', 'mask.png', _encode(_mask((800, 600)))))
+
+
+# endregion Test masked editing (Nano Banana 3)
 
 
 def teardown_module(module):
