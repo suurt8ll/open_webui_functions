@@ -935,6 +935,45 @@ def contents_for_image_task(image_task: str, contents: list[types.Content]) -> t
 
 # endregion Image tasks
 
+# region Request size
+
+# The Developer API takes at most 100 MB per request with inline data; larger requests must send files through the
+# Files API (https://ai.google.dev/gemini-api/docs/file-input-methods). Inline bytes are sent base64-encoded, so they
+# are counted that way. The target leaves room for the request config and JSON formatting.
+INLINE_REQUEST_LIMIT_BYTES: Final = 100 * 1000 * 1000
+INLINE_REQUEST_TARGET_BYTES: Final = 95 * 1000 * 1000
+
+
+def _base64_len(n: int) -> int:
+    return 4 * ((n + 2) // 3)
+
+
+def estimate_request_size(contents: list[types.Content], system_prompt: str | None = None) -> int:
+    """Estimates the size in bytes of a request carrying `contents`, with inline data counted as base64."""
+    size = len((system_prompt or '').encode())
+    for content in contents:
+        for part in content.parts or []:
+            if part.inline_data and part.inline_data.data:
+                size += _base64_len(len(part.inline_data.data))
+            size += len(part.model_dump_json(exclude={'inline_data'}, exclude_none=True))
+    return size
+
+
+def _offloadable_size(part: types.Part) -> int:
+    """The size of the inline file in `part` if it can move to the Files API, else 0. Masked edit parts are left
+    exactly as they were prepared, and SVG is left alone because it is not a documented input type."""
+    blob = part.inline_data
+    if not (blob and blob.data and blob.mime_type) or blob.mime_type == 'image/svg+xml' or part.image_metadata:
+        return 0
+    return len(blob.data)
+
+
+def _format_mb(size: int) -> str:
+    return f'{size / 1_000_000:.0f} MB'
+
+
+# endregion Request size
+
 
 class GeminiContentBuilder:
     """Builds a list of `google.genai.types.Content` objects from the OWUI's body payload."""
@@ -1019,6 +1058,77 @@ class GeminiContentBuilder:
         if self._lone_mask:
             await self._apply_lone_mask(contents, self._lone_mask)
         return contents
+
+    async def fit_request_size(self, contents: list[types.Content]) -> None:
+        """
+        Sends the largest inline files of `contents` through the Files API when the request would be too large to
+        send inline (Developer API only). Generated images in the chat history are always sent inline, so a few
+        high-resolution ones are enough to go over the limit.
+
+        The bytes are uploaded unchanged and each part keeps its thought signature: only the way the file is sent
+        changes. The API strictly validates signatures only on function calls.
+        """
+        size = estimate_request_size(contents, self.system_prompt)
+        if size <= INLINE_REQUEST_TARGET_BYTES or self.vertexai:
+            return
+
+        if not self.options.USE_FILES_API or self.is_temp_chat:
+            if size > INLINE_REQUEST_LIMIT_BYTES:
+                reason = 'USE_FILES_API is off' if not self.options.USE_FILES_API else 'temporary chats do not use it'
+                _log_and_toast(
+                    self.event_emitter,
+                    f'This request is about {_format_mb(size)}, over the 100 MB the Gemini API accepts without the '
+                    f'Files API, and {reason}. The request will probably fail; start a new chat to drop the '
+                    'earlier images.',
+                    'warning',
+                )
+            return
+
+        # Largest first, so that as few files as possible are uploaded.
+        candidates = [
+            (n, part) for content in contents for part in content.parts or [] if (n := _offloadable_size(part))
+        ]
+        chosen: list[types.Part] = []
+        remaining = size
+        for n, part in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
+            if remaining <= INLINE_REQUEST_TARGET_BYTES:
+                break
+            chosen.append(part)
+            remaining -= _base64_len(n)
+
+        status_manager = UploadStatusManager(self.event_emitter)
+        manager_task = asyncio.create_task(status_manager.run())
+        results = await asyncio.gather(
+            *(self._send_part_via_files_api(part, status_manager.queue) for part in chosen), return_exceptions=True
+        )
+        await status_manager.queue.put(('FINALIZE',))
+        await manager_task
+
+        moved = sum(1 for result in results if not isinstance(result, BaseException))
+        new_size = estimate_request_size(contents, self.system_prompt)
+        log.info(f'Request was {_format_mb(size)}; sent {moved} of {len(chosen)} file(s) via the Files API.')
+        if moved:
+            self.event_emitter.emit_status(
+                f'Sent {moved} large file(s) from this chat through the Files API to keep the request under 100 MB.'
+            )
+        if new_size > INLINE_REQUEST_LIMIT_BYTES:
+            _log_and_toast(
+                self.event_emitter,
+                f'This request is still about {_format_mb(new_size)} after moving files to the Files API, over the '
+                '100 MB limit. It will probably fail; start a new chat to drop the earlier images.',
+                'warning',
+            )
+
+    async def _send_part_via_files_api(self, part: types.Part, status_queue: asyncio.Queue) -> None:
+        """Replaces the inline bytes of `part` with a Files API reference to the same bytes. Other fields, such as the
+        thought signature, are kept."""
+        blob = part.inline_data
+        assert blob and blob.data and blob.mime_type
+        gemini_file = await self.files_api_manager.get_or_upload_file(
+            file_bytes=blob.data, mime_type=blob.mime_type, status_queue=status_queue
+        )
+        part.file_data = types.FileData(file_uri=gemini_file.uri, mime_type=gemini_file.mime_type or blob.mime_type)
+        part.inline_data = None
 
     def _retrieve_previous_usage_data(self) -> tuple[int | None, float | None]:
         """
@@ -1471,7 +1581,8 @@ class GeminiContentBuilder:
                     raise ValueError(f"Could not retrieve content for file_id '{file_id}' from assistant history.")
 
                 # Force raw bytes (inline_data) to preserve exact history context for the model.
-                # This ensures we don't convert original inline images into Files API references.
+                # This ensures we don't convert original inline images into Files API references,
+                # unless the request gets too large to send inline (see `fit_request_size`).
                 rehydrated_part = await self._create_genai_part_from_file_data(
                     file_bytes, mime_type, file_id, status_queue, force_raw=True
                 )
@@ -3521,6 +3632,7 @@ class Pipe:
         if image_task:
             contents, task_status = contents_for_image_task(image_task, contents)
             event_emitter.emit_status(f'{task_status}...')
+        await builder.fit_request_size(contents)
 
         # 4. Configuration Building
         gen_content_conf = await self._build_gen_content_config(

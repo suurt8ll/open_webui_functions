@@ -103,6 +103,12 @@ Without a `mask` file name, for example in temporary chats where files have no n
 
 Only the latest message is sent as a masked edit. Masks attached to earlier messages are left out of the conversation history.
 
+### Long chats with large images
+
+Generated images in the chat history are sent back inline, as the API returned them. The Gemini Developer API accepts at most 100 MB of inline data per request, which a few 4K or 8K images can exceed. When a request would go over that (counted with the base64 encoding the files travel in, with 5 MB kept free for the rest of the request), the plugin uploads the largest files to the Google Files API and sends references to them instead, until the request fits. The image bytes and thought signatures are sent unchanged; only how the file is sent changes. Uploads are reused for 48 hours, so later messages in the chat don't upload them again.
+
+This needs the Files API: it is not used when `USE_FILES_API` is off or in temporary chats, and the plugin then warns that the request will probably fail. Edit masks and their base image, and SVG files, always stay inline. Vertex AI requests are not checked.
+
 ### Limitations
 
 -   On the Gemini Developer API the plugin cannot choose the output format (the API rejects `output_mime_type`). With the format unset, the API returns transparent images as PNG and opaque images as JPEG, so `IMAGE_BACKGROUND: TRANSPARENT` gives RGBA PNGs. The plugin stores whatever format the API returns.

@@ -47,6 +47,7 @@ from plugins.filters.gemini_manifold_companion import (
     _resolve_options as _companion_resolve_options,
 )
 from plugins.pipes.gemini_manifold import (
+    FilesAPIError,
     GeminiContentBuilder,
     ImageInput,
     ImageTaskError,
@@ -56,6 +57,7 @@ from plugins.pipes.gemini_manifold import (
     Pipe,
     _resolve_options,
     contents_for_image_task,
+    estimate_request_size,
 )  # gemini_types is google.genai.types
 from plugins.pipes.gemini_manifold import (
     ResolvedOptions as PipeResolvedOptions,
@@ -1781,3 +1783,134 @@ def teardown_module(module):
     del sys.modules['open_webui.models.functions']
     del sys.modules['open_webui.storage.provider']
     del sys.modules['open_webui.utils.misc']
+
+
+# region Test request size (Files API offload)
+
+
+def test_estimate_request_size_counts_inline_data_as_base64():
+    small = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_bytes(data=b'x' * 3, mime_type='image/png')])
+    ]
+    big = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_bytes(data=b'x' * 300, mime_type='image/png')])
+    ]
+    assert estimate_request_size(big) - estimate_request_size(small) == 400 - 4
+    assert estimate_request_size(small, 'system') - estimate_request_size(small) == len('system')
+
+
+def _sized_history() -> tuple[list[gemini_types.Content], dict[str, gemini_types.Part]]:
+    """A chat whose generated images are sent inline: one large, one small, plus a masked edit and an SVG."""
+    parts = {
+        'large': gemini_types.Part(
+            inline_data=gemini_types.Blob(data=b'L' * 900, mime_type='image/png'), thought_signature=b'sig-large'
+        ),
+        'small': gemini_types.Part(inline_data=gemini_types.Blob(data=b's' * 300, mime_type='image/png')),
+        'svg': gemini_types.Part(inline_data=gemini_types.Blob(data=b'<svg/>' * 60, mime_type='image/svg+xml')),
+        'base': gemini_types.Part(
+            inline_data=gemini_types.Blob(data=b'B' * 60, mime_type='image/png'),
+            image_metadata=gemini_types.ImageMetadata(reference_type=gemini_types.ImageReferenceType.BASE_IMAGE),
+        ),
+    }
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='Draw it.')]),
+        gemini_types.Content(role='model', parts=[parts['small'], parts['svg'], parts['large']]),
+        gemini_types.Content(role='user', parts=[parts['base'], gemini_types.Part.from_text(text='Edit it.')]),
+    ]
+    return contents, parts
+
+
+@pytest.fixture
+def small_request_limit(monkeypatch) -> int:
+    """Scales the 100 MB limit down so that `_sized_history` fits once its large image (1200 bytes as base64) is
+    replaced by a Files API reference (about 60 bytes), but not before. Returns the target size."""
+    target = estimate_request_size(_sized_history()[0]) - 1200 + 100
+    monkeypatch.setattr('plugins.pipes.gemini_manifold.INLINE_REQUEST_TARGET_BYTES', target)
+    monkeypatch.setattr('plugins.pipes.gemini_manifold.INLINE_REQUEST_LIMIT_BYTES', target + 100)
+    return target
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_sends_largest_files_via_files_api(pipe_instance_fixture, small_request_limit):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    files_api_manager.get_or_upload_file.return_value = gemini_types.File(uri='files/large', mime_type='image/png')
+    contents, parts = _sized_history()
+    assert estimate_request_size(contents) > small_request_limit + 100
+
+    await builder.fit_request_size(contents)
+
+    files_api_manager.get_or_upload_file.assert_awaited_once()
+    assert files_api_manager.get_or_upload_file.await_args.kwargs['file_bytes'] == b'L' * 900
+    large = parts['large']
+    assert large.inline_data is None
+    assert large.file_data == gemini_types.FileData(file_uri='files/large', mime_type='image/png')
+    # Only the way the file is sent changes: the part keeps its thought signature and its place.
+    assert large.thought_signature == b'sig-large'
+    assert contents[1].parts[2] is large
+    for name in ('small', 'svg', 'base'):
+        assert parts[name].inline_data is not None
+    assert estimate_request_size(contents) <= small_request_limit
+    assert any('Files API' in c.args[0] for c in event_emitter.emit_status.call_args_list)
+    event_emitter.emit_toast.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_leaves_small_requests_alone(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    contents, parts = _sized_history()
+    await builder.fit_request_size(contents)
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    assert parts['large'].inline_data is not None
+    event_emitter.emit_toast.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_skips_vertex_ai(pipe_instance_fixture, small_request_limit):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    builder.vertexai = True
+    contents, _ = _sized_history()
+    await builder.fit_request_size(contents)
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    event_emitter.emit_toast.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('chat_id', 'use_files_api', 'reason'),
+    [('test_chat_id', False, 'USE_FILES_API is off'), ('local:temp', True, 'temporary chats')],
+)
+async def test_fit_request_size_warns_without_files_api(
+    pipe_instance_fixture, small_request_limit, chat_id, use_files_api, reason
+):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [], chat_id=chat_id)
+    builder.options = builder.options.model_copy(update={'USE_FILES_API': use_files_api})
+    contents, parts = _sized_history()
+
+    await builder.fit_request_size(contents)
+
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    assert parts['large'].inline_data is not None
+    event_emitter.emit_toast.assert_called_once()
+    msg, level = event_emitter.emit_toast.call_args.args
+    assert reason in msg and level == 'warning'
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_keeps_file_inline_when_upload_fails(pipe_instance_fixture, small_request_limit):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    files_api_manager.get_or_upload_file.side_effect = FilesAPIError('upload failed')
+    contents, parts = _sized_history()
+
+    await builder.fit_request_size(contents)
+
+    assert parts['large'].inline_data is not None and parts['large'].file_data is None
+    event_emitter.emit_toast.assert_called_once()
+    assert event_emitter.emit_toast.call_args.args[1] == 'warning'
+
+
+# endregion Test request size (Files API offload)
