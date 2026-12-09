@@ -89,11 +89,13 @@ With `IMAGE_SEARCH_GROUNDING` on and the Google Search toggle enabled, supported
 
 A hard mask-based edit changes only the white part of a black-and-white mask and keeps every black pixel as it was. It is enabled for models with `masked_editing: true`.
 
+The easiest way to make the mask is the [Mask Painter](../actions/gemini_mask_painter.md) action: click its button under a reply, paint over the area to change, and it attaches the image and the mask for you. To make the mask yourself:
+
 1.  Make a mask the same size and shape as the image you want to edit: paint the area to change white and leave the rest black (or transparent).
 2.  Attach the image and the mask to your message, and name the mask file with the word `mask`, e.g. `mask.png` or `photo_mask.png`.
 3.  Describe the change in the message, e.g. "Replace the mug in the masked area with a ceramic teapot."
 
-To edit the image the model just generated, download it, draw a mask over it and attach only the mask: it is applied to the latest generated image in the chat.
+To edit the image the model just generated without the painter, download it, draw a mask over it and attach only the mask: it is applied to the latest generated image in the chat.
 
 The plugin turns the mask into what the API expects: a binary PNG of exactly the image's size (soft brush edges are rounded to black or white, and a mask exported at another resolution is scaled). It also applies the image's EXIF rotation, and scales the image and mask to fit the API's input limits (at least 512 px on the short side and about 2048x2048 pixels in total). A toast confirms the masked edit and any resizing.
 

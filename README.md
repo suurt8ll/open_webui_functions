@@ -23,6 +23,8 @@ The plugins are organized by type within the `plugins/` directory:
 -   `plugins/filters/`: Filter plugins that modify request and response data.
     -   `gemini_manifold_companion.py`: A companion filter for the Gemini Manifold pipe providing enhanced functionality like Google Search grounding. See the [Detailed Documentation](docs/plugins/filters/gemini_manifold_companion.md).
     -   `system_prompt_injector.py`: Allows changing chat options like system prompt and temperature directly from the chatbox. Pairs well with the Open WebUI "Prompts" feature.
+-   `plugins/actions/`: Action plugins that add buttons under chat messages.
+    -   `gemini_mask_painter.py`: Paint an edit mask over an image in the browser and send it as a masked edit to Nano Banana 3 through the Gemini Manifold pipe. See the [Detailed Documentation](docs/plugins/actions/gemini_mask_painter.md).
 
 ## Installation/Updating
 
