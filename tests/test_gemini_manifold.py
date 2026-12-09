@@ -1,9 +1,11 @@
 import sys
+from pathlib import Path
 from typing import cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 import pytest_asyncio
+import yaml
 from aiocache.base import BaseCache
 
 # --- Mock problematic Open WebUI modules BEFORE they are imported by your plugin ---
@@ -46,6 +48,9 @@ from plugins.pipes.gemini_manifold import (
     Pipe,
     _resolve_options,
 )  # gemini_types is google.genai.types
+from plugins.pipes.gemini_manifold import (
+    ResolvedOptions as PipeResolvedOptions,
+)
 from plugins.pipes.gemini_manifold import (
     types as gemini_types,
 )
@@ -1025,6 +1030,120 @@ def test_resolve_thinking_config_xhigh(rules):
 
 
 # endregion Test THINKING_CONFIG_RULES thinking levels
+
+
+# region Test image generation config (Nano Banana 3)
+_MODELS_YAML_PATH = Path(__file__).resolve().parents[1] / 'plugins' / 'pipes' / 'gemini_models.yaml'
+
+
+@pytest.fixture(scope='module')
+def models_yaml_config() -> dict:
+    with _MODELS_YAML_PATH.open(encoding='utf-8') as f:
+        return yaml.safe_load(f)
+
+
+async def _build_config(pipe: Pipe, model_id: str, config: dict, body: dict | None = None, **option_overrides):
+    """Runs Pipe._build_gen_content_config for `model_id` with toggle filters reported as unavailable."""
+    options = PipeResolvedOptions(**{**pipe.valves.model_dump(), **option_overrides})
+    metadata = {'canonical_model_id': model_id, 'features': {}}
+    with patch.object(pipe, '_get_toggleable_feature_status', AsyncMock(return_value=(False, False))):
+        return await pipe._build_gen_content_config(body or {}, metadata, options, config, MagicMock())  # type: ignore[arg-type]
+
+
+def test_nano_banana_3_yaml_entry(models_yaml_config):
+    entry = models_yaml_config['gemini-nano-banana-3']
+    assert entry['capabilities']['image_generation'] is True
+    image_cfg = entry['image_generation']
+    assert image_cfg['resolutions'] == ['1K', '2K', '4K', '8K']
+    assert image_cfg['background'] is True
+    assert image_cfg['masked_editing'] is True
+    assert entry['pricing']['image_output'][0]['price_per_million'] == 30.0
+
+
+@pytest.mark.parametrize('value', ['transparent', ' Transparent ', 'TRANSPARENT'])
+def test_image_background_option_is_case_insensitive(value):
+    assert Pipe.Valves(IMAGE_BACKGROUND=value).IMAGE_BACKGROUND == 'TRANSPARENT'
+
+
+def test_image_background_option_rejects_unknown_value():
+    with pytest.raises(ValueError):
+        Pipe.Valves(IMAGE_BACKGROUND='checkerboard')
+
+
+def test_image_background_chat_param_resolves(pipe_instance_fixture):
+    """A hand-typed chat param (`image_background: transparent`) reaches the resolved options."""
+    pipe, _ = pipe_instance_fixture
+    options = _resolve_options(pipe.valves, None, USER_EMAIL_REGULAR, {'image_background': 'transparent'}, {})  # type: ignore[arg-type]
+    assert options.IMAGE_BACKGROUND == 'TRANSPARENT'
+
+
+@pytest.mark.asyncio
+async def test_nano_banana_3_config_sends_8k_and_background(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf = await _build_config(
+        pipe,
+        'gemini-nano-banana-3',
+        models_yaml_config,
+        body={'max_tokens': 1000},
+        IMAGE_RESOLUTION='8K',
+        IMAGE_BACKGROUND='TRANSPARENT',
+    )
+    assert conf.response_modalities == ['TEXT', 'IMAGE']
+    assert conf.image_config is not None
+    assert conf.image_config.image_size == '8K'
+    assert conf.image_config.background == gemini_types.Background.TRANSPARENT
+    # Image models never get max_output_tokens.
+    assert conf.max_output_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_background_not_sent_to_models_without_support(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf = await _build_config(
+        pipe, 'gemini-nano-banana-2.1', models_yaml_config, IMAGE_RESOLUTION='2K', IMAGE_BACKGROUND='TRANSPARENT'
+    )
+    assert conf.image_config is not None
+    assert conf.image_config.image_size == '2K'
+    assert conf.image_config.background is None
+
+
+@pytest.mark.asyncio
+async def test_unset_aspect_ratio_does_not_warn(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    with patch('plugins.pipes.gemini_manifold._log_and_toast') as mock_toast:
+        conf = await _build_config(pipe, 'gemini-nano-banana-3', models_yaml_config)
+    mock_toast.assert_not_called()
+    assert conf.image_config is None
+
+
+@pytest.mark.asyncio
+async def test_text_model_keeps_max_output_tokens(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf = await _build_config(
+        pipe, 'gemini-4-neon', models_yaml_config, body={'max_tokens': 1000}, IMAGE_BACKGROUND='TRANSPARENT'
+    )
+    assert conf.max_output_tokens == 1000
+    assert conf.response_modalities == ['TEXT']
+    assert conf.image_config is None
+
+
+@pytest.mark.parametrize(
+    'is_image_model, resolution, expected',
+    [
+        (True, '8K', True),
+        (True, '4K', True),
+        (True, '2K', True),
+        (True, '1K', False),
+        (True, None, False),
+        # IMAGE_RESOLUTION is global: it must not disable streaming for text models.
+        (False, '4K', False),
+    ],
+)
+def test_needs_non_streaming_call(is_image_model, resolution, expected):
+    assert Pipe._needs_non_streaming_call(is_image_model, resolution) is expected
+
+
+# endregion Test image generation config (Nano Banana 3)
 
 
 def teardown_module(module):

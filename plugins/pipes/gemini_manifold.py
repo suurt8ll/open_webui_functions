@@ -7,7 +7,7 @@ author_url: https://github.com/suurt8ll
 funding_url: https://github.com/suurt8ll/open_webui_functions
 license: MIT
 version: 2.1.0
-requirements: google-genai==3.3.0
+requirements: google-genai==3.8.0
 """
 
 from __future__ import annotations
@@ -1627,7 +1627,16 @@ _VALVE_DESCRIPTIONS: Final[dict[str, str]] = {
     ),
     'IMAGE_RESOLUTION': (
         'Output resolution for generated images.\n\n'
-        "If set to `None`, Google's backend uses its default value (typically `1K`)."
+        "If set to `None`, Google's backend uses its default value (typically `1K`).\n\n"
+        '`8K` is only supported by Nano Banana 3. Resolutions above `1K` force a non-streaming request.'
+    ),
+    'IMAGE_BACKGROUND': (
+        'Background transparency for generated images, on models that support it (e.g. Nano Banana 3):\n'
+        '- `AUTO`: the model picks a transparent or opaque background from the prompt and input images.\n'
+        '- `TRANSPARENT`: always return a transparent RGBA PNG.\n'
+        '- `OPAQUE`: always return an opaque image.\n\n'
+        "If set to `None`, the field is not sent and Google's backend uses `AUTO`."
+        ' Ignored for models that do not declare `image_generation.background` in the model config.'
     ),
     'IMAGE_ASPECT_RATIO': (
         'Aspect ratio for image generation.\n\n'
@@ -1677,7 +1686,8 @@ class _SharedValves(BaseModel):
     USE_FILES_API: bool = _admin_field('USE_FILES_API', True)
     PARSE_YOUTUBE_URLS: bool = _admin_field('PARSE_YOUTUBE_URLS', True)
     MAPS_GROUNDING_COORDINATES: str | None = _admin_field('MAPS_GROUNDING_COORDINATES')
-    IMAGE_RESOLUTION: Literal['512PX', '1K', '2K', '4K'] | None = _admin_field('IMAGE_RESOLUTION')
+    IMAGE_RESOLUTION: Literal['512PX', '1K', '2K', '4K', '8K'] | None = _admin_field('IMAGE_RESOLUTION')
+    IMAGE_BACKGROUND: Literal['AUTO', 'TRANSPARENT', 'OPAQUE'] | None = _admin_field('IMAGE_BACKGROUND')
     IMAGE_ASPECT_RATIO: (
         Literal[
             '1:1',
@@ -1771,6 +1781,12 @@ class _SharedValves(BaseModel):
         raise ValueError(
             f'Invalid type for THINKING_CONFIG_RULES: {type(v).__name__}. Expected int (>= -1), str, or None.'
         )
+
+    @field_validator('IMAGE_BACKGROUND', mode='before')
+    @classmethod
+    def normalize_image_background(cls, v: Any) -> Any:
+        """Accepts `transparent`/`Transparent` etc. (chat params are typed by hand) by upper-casing strings."""
+        return v.strip().upper() if isinstance(v, str) else v
 
     @field_validator('MAPS_GROUNDING_COORDINATES', mode='after')
     @classmethod
@@ -2395,6 +2411,18 @@ class Pipe:
         return False
 
     @staticmethod
+    def _needs_non_streaming_call(is_image_model: bool, image_resolution: str | None) -> bool:
+        """Whether a request must use the non-streaming SDK call because it asks for a high-resolution image.
+
+        google-genai<3.8 read streamed SSE lines with a 4 MiB line limit, so a high-resolution image
+        (one base64 line) raised aiohttp's "chunk too big" error. 3.8 splits lines itself without a limit,
+        but streaming gains nothing for images (they arrive in one chunk), so they keep the non-streaming call.
+        Only image models are affected: IMAGE_RESOLUTION is a global option and must not turn off
+        streaming for text models.
+        """
+        return is_image_model and image_resolution in ('2K', '4K', '8K')
+
+    @staticmethod
     def _parse_gemini_version(model_id: str) -> float:
         """Extracts the Gemini model version number from model ID.
 
@@ -2509,6 +2537,91 @@ class Pipe:
 
         return None, None
 
+    @staticmethod
+    def _get_image_generation_config(model_id: str, config: dict) -> dict[str, Any]:
+        """Returns the model's `image_generation` block from the model config, or an empty dict."""
+        image_cfg = (config.get(model_id) or {}).get('image_generation') or {}
+        return image_cfg if isinstance(image_cfg, dict) else {}
+
+    @staticmethod
+    def _build_image_config(
+        model_id: str,
+        image_cfg: dict[str, Any],
+        options: ResolvedOptions,
+        event_emitter: EventEmitter,
+    ) -> types.ImageConfig | None:
+        """Builds the ImageConfig for an image model from the options and its `image_generation` config block."""
+        supported_resolutions = image_cfg.get('resolutions', []) or []
+        supported_aspect_ratios = image_cfg.get('aspect_ratios', []) or []
+
+        if not isinstance(supported_resolutions, list):
+            supported_resolutions = []
+        if not isinstance(supported_aspect_ratios, list):
+            supported_aspect_ratios = []
+
+        image_config_kwargs: dict[str, Any] = {}
+
+        # Missing/empty resolutions means the model doesn't support `image_size`.
+        if supported_resolutions and options.IMAGE_RESOLUTION:
+            if options.IMAGE_RESOLUTION not in supported_resolutions:
+                warn_msg = (
+                    f"Option IMAGE_RESOLUTION '{options.IMAGE_RESOLUTION}' is not listed in "
+                    f"supported resolutions for '{model_id}': {supported_resolutions}. "
+                    'Using it anyway; the API will likely reject it.'
+                )
+                _log_and_toast(event_emitter, warn_msg, level='warning')
+            else:
+                log.debug(f'Setting image resolution to {options.IMAGE_RESOLUTION}')
+
+            image_config_kwargs['image_size'] = options.IMAGE_RESOLUTION
+        else:
+            log.debug(
+                f"Model '{model_id}' does not declare supported image resolutions; skipping ImageConfig.image_size."
+            )
+
+        if not supported_aspect_ratios:
+            warn_msg = (
+                f"Model '{model_id}' is an image model but "
+                '`image_generation.aspect_ratios` is missing or empty. '
+                'This config entry looks malformed; using the option value anyway.'
+            )
+            _log_and_toast(event_emitter, warn_msg, level='warning')
+        elif options.IMAGE_ASPECT_RATIO and options.IMAGE_ASPECT_RATIO not in supported_aspect_ratios:
+            warn_msg = (
+                f"Option IMAGE_ASPECT_RATIO '{options.IMAGE_ASPECT_RATIO}' is not listed in "
+                f"supported aspect ratios for '{model_id}': {supported_aspect_ratios}. "
+                'Using it anyway; the API will likely reject it.'
+            )
+            _log_and_toast(event_emitter, warn_msg, level='warning')
+        elif options.IMAGE_ASPECT_RATIO:
+            log.debug(f'Setting image aspect ratio to {options.IMAGE_ASPECT_RATIO}')
+
+        if options.IMAGE_ASPECT_RATIO:
+            image_config_kwargs['aspect_ratio'] = options.IMAGE_ASPECT_RATIO
+
+        if background := Pipe._resolve_image_background(model_id, image_cfg, options.IMAGE_BACKGROUND):
+            image_config_kwargs['background'] = background
+
+        return types.ImageConfig(**image_config_kwargs) if image_config_kwargs else None
+
+    @staticmethod
+    def _resolve_image_background(model_id: str, image_cfg: dict[str, Any], background: str | None) -> str | None:
+        """Returns IMAGE_BACKGROUND if the model supports it, else None.
+
+        Background transparency is only sent to models that declare `image_generation.background`, because
+        IMAGE_BACKGROUND is a global option and older image models would reject the field.
+        """
+        if not background:
+            return None
+        if image_cfg.get('background') is not True:
+            log.info(
+                f"Model '{model_id}' does not declare `image_generation.background`; "
+                f'ignoring IMAGE_BACKGROUND={background}.'
+            )
+            return None
+        log.debug(f'Setting image background to {background}')
+        return background
+
     async def _build_gen_content_config(
         self,
         body: Body,
@@ -2581,13 +2694,22 @@ class Pipe:
             thinking_conf = types.ThinkingConfig(**thinking_kwargs)
             log.info('Final thinking config payload:', payload=thinking_conf)
 
+        is_image_model = self._is_image_model(model_id, config)
+
+        # Nano Banana image models don't support `max_output_tokens`: it doesn't cap image tokens and
+        # setting it can make requests incomplete or fail, so it is never sent to image models.
+        max_output_tokens = body.get('max_tokens')
+        if is_image_model and max_output_tokens is not None:
+            log.info(f"Model '{model_id}' is an image model; not sending max_output_tokens={max_output_tokens}.")
+            max_output_tokens = None
+
         # TODO: Take defaults from the general front-end config.
         # system_instruction is intentionally left unset here. It will be set by the caller.
         gen_content_conf = types.GenerateContentConfig(
             temperature=body.get('temperature'),
             top_p=body.get('top_p'),
             top_k=body.get('top_k'),
-            max_output_tokens=body.get('max_tokens'),
+            max_output_tokens=max_output_tokens,
             stop_sequences=body.get('stop'),
             safety_settings=safety_settings,
             thinking_config=thinking_conf,
@@ -2600,63 +2722,12 @@ class Pipe:
             log.debug('Task model detected. Skipping tool configuration.')
             return gen_content_conf
 
-        if self._is_image_model(model_id, config):
+        if is_image_model:
             gen_content_conf.response_modalities.append('IMAGE')
 
-            image_cfg = config.get(model_id, {}).get('image_generation', {}) or {}
-            if not isinstance(image_cfg, dict):
-                image_cfg = {}
-
-            supported_resolutions = image_cfg.get('resolutions', []) or []
-            supported_aspect_ratios = image_cfg.get('aspect_ratios', []) or []
-
-            if not isinstance(supported_resolutions, list):
-                supported_resolutions = []
-            if not isinstance(supported_aspect_ratios, list):
-                supported_aspect_ratios = []
-
-            image_config_kwargs: dict[str, Any] = {}
-
-            # Missing/empty resolutions means the model doesn't support `image_size`.
-            if supported_resolutions and options.IMAGE_RESOLUTION:
-                if options.IMAGE_RESOLUTION not in supported_resolutions:
-                    warn_msg = (
-                        f"Option IMAGE_RESOLUTION '{options.IMAGE_RESOLUTION}' is not listed in "
-                        f"supported resolutions for '{model_id}': {supported_resolutions}. "
-                        'Using it anyway; the API will likely reject it.'
-                    )
-                    _log_and_toast(event_emitter, warn_msg, level='warning')
-                else:
-                    log.debug(f'Setting image resolution to {options.IMAGE_RESOLUTION}')
-
-                image_config_kwargs['image_size'] = options.IMAGE_RESOLUTION
-            else:
-                log.debug(
-                    f"Model '{model_id}' does not declare supported image resolutions; skipping ImageConfig.image_size."
-                )
-
-            if not supported_aspect_ratios:
-                warn_msg = (
-                    f"Model '{model_id}' is an image model but "
-                    '`image_generation.aspect_ratios` is missing or empty. '
-                    'This config entry looks malformed; using the option value anyway.'
-                )
-                _log_and_toast(event_emitter, warn_msg, level='warning')
-            elif options.IMAGE_ASPECT_RATIO not in supported_aspect_ratios:
-                warn_msg = (
-                    f"Option IMAGE_ASPECT_RATIO '{options.IMAGE_ASPECT_RATIO}' is not listed in "
-                    f"supported aspect ratios for '{model_id}': {supported_aspect_ratios}. "
-                    'Using it anyway; the API will likely reject it.'
-                )
-                _log_and_toast(event_emitter, warn_msg, level='warning')
-            else:
-                log.debug(f'Setting image aspect ratio to {options.IMAGE_ASPECT_RATIO}')
-
-            if options.IMAGE_ASPECT_RATIO:
-                image_config_kwargs['aspect_ratio'] = options.IMAGE_ASPECT_RATIO
-
-            if image_config_kwargs:
-                gen_content_conf.image_config = types.ImageConfig(**image_config_kwargs)
+            gen_content_conf.image_config = self._build_image_config(
+                model_id, self._get_image_generation_config(model_id, config), options, event_emitter
+            )
 
         gen_content_conf.tools = []
 
@@ -2851,10 +2922,8 @@ class Pipe:
         is_streaming_request = body.get('stream', True)
         use_streaming_api = is_streaming_request
 
-        # the Google GenAI SDK's streaming method often raises a "chunk too big" error
-        # if a high-resolution image is requested. We avoid this by forcing
-        # a non-streaming SDK call, while still yielding the result as a stream to OWUI.
-        if use_streaming_api and options.IMAGE_RESOLUTION in ['2K', '4K']:
+        # High-resolution images use a non-streaming SDK call; the result is still yielded as a stream to OWUI.
+        if use_streaming_api and self._needs_non_streaming_call(is_image_model, options.IMAGE_RESOLUTION):
             log.info(
                 f'Forcing non-streaming SDK call due to {options.IMAGE_RESOLUTION} resolution '
                 "to avoid GenAI SDK 'chunk too big' errors."
