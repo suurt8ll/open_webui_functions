@@ -15,7 +15,7 @@ Here's a breakdown of implemented and planned features for the Gemini Manifold p
 -   [x] Display thinking summary
 -   [x] Thinking budget
 -   [x] Reasoning toggle (Reason filter function required, see [it's doc](../filters/gemini_reasoning_toggle.md))
--   [x] Native image generation and editing (image output), including transparent backgrounds and hard mask-based edits on Nano Banana 3 (see [Image generation and editing](#image-generation-and-editing))
+-   [x] Native image generation and editing (image output), including transparent backgrounds, hard mask-based edits, upscaling and layered SVG output on Nano Banana 3, and image search grounding (see [Image generation and editing](#image-generation-and-editing))
 -   [x] Document understanding (PDF and plaintext files). (Gemini Manifold Companion >= 1.4.0 filter required, see [it's doc](../filters/gemini_manifold_companion.md))
 -   [x] Image input
 -   [x] YouTube video input (automatically detects youtube.com and youtu.be URLs in messages)
@@ -60,8 +60,30 @@ These can be set by the admin, overridden in user valves, or set per chat as cus
 -   `IMAGE_RESOLUTION`: `512PX`, `1K`, `2K`, `4K` or `8K` (`8K` is Nano Banana 3 only). Images above `1K` are requested without streaming, because large images used to break the SDK's streaming parser.
 -   `IMAGE_ASPECT_RATIO`: one of the model's `aspect_ratios`.
 -   `IMAGE_BACKGROUND`: `AUTO`, `TRANSPARENT` or `OPAQUE`. Only sent to models with `background: true` (Nano Banana 3). `TRANSPARENT` asks for an RGBA image.
+-   `IMAGE_TASK`: `UPSCALE` or `SVG_LAYERING`, see [Upscaling and layered SVG](#upscaling-and-layered-svg-nano-banana-3). Only used by models that list the task under `tasks`.
+-   `IMAGE_SEARCH_GROUNDING`: `true` lets the model search for images as well as web pages when the Google Search toggle is on. Only used on the Gemini Developer API, by models with `image_search: true` (Nano Banana 3, Nano Banana 2.1, Gemini 3.1 Flash Image). Off by default: each search query is billed, and image search cannot look up people.
 
 Image models do not accept a maximum output length, so the chat's `max_tokens` is not sent to them.
+
+Image models that list `thinking_levels` only get those levels: Nano Banana 3 and 2.1 take `MINIMAL`, `MEDIUM` (default) and `HIGH`; Gemini 3.1 Flash Image and Flash Lite Image take `MINIMAL` (default) and `HIGH`. Another level from `THINKING_CONFIG_RULES` is not sent (a toast says so), and the model uses its default. To set a level for image models only, add a rule for them, e.g. `{"nano-banana": "HIGH", ".*": "LOW"}`.
+
+### Upscaling and layered SVG (Nano Banana 3)
+
+These are special requests selected with `IMAGE_TASK`. The easiest way to use them is a workspace model per task: create a model based on Nano Banana 3 (e.g. "Nano Banana Upscaler") and add the custom parameter `IMAGE_TASK` = `UPSCALE` (or `SVG_LAYERING`) under its advanced parameters. Switch to that model in a chat when you need it.
+
+**`UPSCALE`** upscales images without changing their content and keeps their aspect ratio.
+
+-   It upscales the images attached to your message (1 to 14). With no attachment, it upscales the images of the latest reply that has any, e.g. the image Nano Banana just generated.
+-   Only the images are sent: the API rejects text, so the message text is ignored, and so is the rest of the conversation.
+-   The target size is `IMAGE_RESOLUTION`: `2K`, `4K` or `8K` (another value, or none, gives `2K`). `8K` needs an input of at least `2K`, so upscale a `1K` image to `2K` first. `IMAGE_ASPECT_RATIO` and `IMAGE_BACKGROUND` are not sent.
+
+**`SVG_LAYERING`** generates an editable layered SVG (with `<text>` elements and `<g>` groups) and a PNG preview. The preview is shown in the chat and the SVG is offered as a download link. Layered SVG generation is single-turn, so only your latest message is sent, not the rest of the conversation.
+
+Neither task supports tools, so Google Search and code execution are turned off for them (a toast says so). Both are requested without streaming and can take several minutes, especially at `4K` and `8K`.
+
+### Image search
+
+With `IMAGE_SEARCH_GROUNDING` on and the Google Search toggle enabled, supported models can use images from Google Search as visual context. The companion filter lists the sources under the reply as links to the page that contains each image (not the image file itself), as Google's display requirements ask, and adds the image search queries to the search status.
 
 ### Masked edits (Nano Banana 3)
 
@@ -83,7 +105,8 @@ Only the latest message is sent as a masked edit. Masks attached to earlier mess
 
 ### Limitations
 
--   On the Gemini Developer API the plugin cannot choose the output format (the API rejects `output_mime_type`), so opaque images come back as JPEG. Per Google's docs, transparent images default to PNG, so `IMAGE_BACKGROUND: TRANSPARENT` should still produce RGBA PNGs; the plugin stores whatever format the API returns.
+-   On the Gemini Developer API the plugin cannot choose the output format (the API rejects `output_mime_type`). With the format unset, the API returns transparent images as PNG and opaque images as JPEG, so `IMAGE_BACKGROUND: TRANSPARENT` gives RGBA PNGs. The plugin stores whatever format the API returns.
+-   Google requires apps that use Search grounding to show the search suggestions the API returns (`searchEntryPoint`). The companion filter does not display them yet.
 -   The model config is fetched from `MODEL_CONFIG_PATH` (the companion filter's setting). Models only get the options above if that YAML has their `image_generation` entries.
 
 ## Troubleshooting

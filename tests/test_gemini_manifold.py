@@ -49,11 +49,13 @@ from plugins.filters.gemini_manifold_companion import (
 from plugins.pipes.gemini_manifold import (
     GeminiContentBuilder,
     ImageInput,
+    ImageTaskError,
     MaskedEditError,
     MaskedEditPlan,
     MaskedEditPreparer,
     Pipe,
     _resolve_options,
+    contents_for_image_task,
 )  # gemini_types is google.genai.types
 from plugins.pipes.gemini_manifold import (
     ResolvedOptions as PipeResolvedOptions,
@@ -1010,6 +1012,29 @@ def test_companion_admin_only_fields_empty(companion_filter_fixture):
 # endregion Test companion filter `_resolve_options`
 
 
+@pytest.mark.asyncio
+async def test_companion_emits_image_search_sources_without_supports(companion_filter_fixture):
+    """Image search sources link to the page containing the image, even when the response has no supports."""
+    f = companion_filter_fixture
+    emitter = MagicMock()
+    chunks = [
+        gemini_types.GroundingChunk(
+            image=gemini_types.GroundingChunkImage(
+                source_uri='https://example.com/butterflies',
+                image_uri='https://example.com/img/timareta.jpg',
+                title='Timareta butterflies',
+                domain='example.com',
+            )
+        ),
+        gemini_types.GroundingChunk(web=gemini_types.GroundingChunkWeb(uri='https://example.org/', title='org')),
+    ]
+    await f._resolve_and_emit_sources(grounding_chunks=chunks, supports=[], emitter=emitter, valves=f.valves)
+    emitter.emit_sources.assert_called_once()
+    source = emitter.emit_sources.call_args.args[0]
+    assert [m['source'] for m in source['metadata']] == ['https://example.com/butterflies', 'https://example.org/']
+    assert 'Image search result' in source['document'][0]
+
+
 # region Test THINKING_CONFIG_RULES thinking levels
 
 
@@ -1148,6 +1173,242 @@ async def test_text_model_keeps_max_output_tokens(pipe_instance_fixture, models_
 )
 def test_needs_non_streaming_call(is_image_model, resolution, expected):
     assert Pipe._needs_non_streaming_call(is_image_model, resolution) is expected
+
+
+def test_image_tasks_always_use_non_streaming_call():
+    assert Pipe._needs_non_streaming_call(True, None, 'UPSCALE') is True
+    assert Pipe._needs_non_streaming_call(True, '1K', 'SVG_LAYERING') is True
+
+
+async def _build_task_config(
+    pipe: Pipe, model_id: str, config: dict, image_task: str | None, features: dict | None = None, **option_overrides
+):
+    """Like `_build_config`, with an image task and UI feature toggles. Returns the config and the toast mock."""
+    options = PipeResolvedOptions(**{**pipe.valves.model_dump(), **option_overrides})
+    metadata = {'canonical_model_id': model_id, 'features': features or {}}
+    with (
+        patch.object(pipe, '_get_toggleable_feature_status', AsyncMock(return_value=(False, False))),
+        patch('plugins.pipes.gemini_manifold._log_and_toast') as mock_toast,
+    ):
+        conf = await pipe._build_gen_content_config({}, metadata, options, config, MagicMock(), image_task)  # type: ignore[arg-type]
+    return conf, mock_toast
+
+
+def test_image_model_thinking_levels_in_yaml(models_yaml_config):
+    assert models_yaml_config['gemini-nano-banana-3']['thinking_levels'] == ['MINIMAL', 'MEDIUM', 'HIGH']
+    assert models_yaml_config['gemini-nano-banana-2.1']['thinking_levels'] == ['MINIMAL', 'MEDIUM', 'HIGH']
+    assert models_yaml_config['gemini-3.1-flash-image']['thinking_levels'] == ['MINIMAL', 'HIGH']
+    assert models_yaml_config['gemini-3.1-flash-lite-image']['thinking_levels'] == ['MINIMAL', 'HIGH']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_id, level, expected',
+    [
+        ('gemini-nano-banana-3', 'HIGH', 'HIGH'),
+        ('gemini-nano-banana-3', 'LOW', None),
+        ('gemini-nano-banana-3', 'XHIGH', None),
+        ('gemini-3.1-flash-image', 'MEDIUM', None),
+        # Models without `thinking_levels` get any level.
+        ('gemini-4-neon', 'LOW', 'LOW'),
+    ],
+)
+async def test_unsupported_thinking_level_is_dropped(
+    pipe_instance_fixture, models_yaml_config, model_id, level, expected
+):
+    pipe, _ = pipe_instance_fixture
+    conf, mock_toast = await _build_task_config(pipe, model_id, models_yaml_config, None, THINKING_CONFIG_RULES=level)
+    assert conf.thinking_config is not None
+    assert conf.thinking_config.thinking_level == expected
+    assert mock_toast.called is (expected is None)
+
+
+@pytest.mark.parametrize('value', ['upscale', ' Upscale ', 'UPSCALE'])
+def test_image_task_option_is_case_insensitive(value):
+    assert Pipe.Valves(IMAGE_TASK=value).IMAGE_TASK == 'UPSCALE'
+
+
+def test_resolve_image_task(models_yaml_config):
+    nb3 = models_yaml_config['gemini-nano-banana-3']['image_generation']
+    nb21 = models_yaml_config['gemini-nano-banana-2.1']['image_generation']
+    emitter = MagicMock()
+    with patch('plugins.pipes.gemini_manifold._log_and_toast') as mock_toast:
+        assert Pipe._resolve_image_task('gemini-nano-banana-3', nb3, 'UPSCALE', emitter) == 'UPSCALE'
+        assert Pipe._resolve_image_task('gemini-nano-banana-3', nb3, None, emitter) is None
+        # Text models ignore the option quietly; image models without the task say so.
+        assert Pipe._resolve_image_task('gemini-4-neon', {}, 'UPSCALE', emitter) is None
+        mock_toast.assert_not_called()
+        assert Pipe._resolve_image_task('gemini-nano-banana-2.1', nb21, 'SVG_LAYERING', emitter) is None
+        mock_toast.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_upscale_config(pipe_instance_fixture, models_yaml_config):
+    """Upscaling sends only the task and size: no aspect ratio, background, thinking or tools."""
+    pipe, _ = pipe_instance_fixture
+    conf, mock_toast = await _build_task_config(
+        pipe,
+        'gemini-nano-banana-3',
+        models_yaml_config,
+        'UPSCALE',
+        features={'google_search_tool': True},
+        IMAGE_RESOLUTION='4K',
+        IMAGE_ASPECT_RATIO='16:9',
+        IMAGE_BACKGROUND='TRANSPARENT',
+        THINKING_CONFIG_RULES='HIGH',
+    )
+    assert conf.image_config == gemini_types.ImageConfig(task='UPSCALE', image_size='4K')
+    assert conf.response_modalities == ['IMAGE']
+    assert conf.thinking_config is None
+    assert not conf.tools
+    mock_toast.assert_called_once()  # Search was requested but is turned off.
+
+
+@pytest.mark.asyncio
+async def test_upscale_config_ignores_unsupported_resolution(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf, _ = await _build_task_config(
+        pipe, 'gemini-nano-banana-3', models_yaml_config, 'UPSCALE', IMAGE_RESOLUTION='1K'
+    )
+    assert conf.image_config == gemini_types.ImageConfig(task='UPSCALE')
+
+
+@pytest.mark.asyncio
+async def test_svg_layering_config(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf, _ = await _build_task_config(
+        pipe,
+        'gemini-nano-banana-3',
+        models_yaml_config,
+        'SVG_LAYERING',
+        features={'google_search_tool': True},
+        IMAGE_RESOLUTION='2K',
+        IMAGE_ASPECT_RATIO='3:4',
+    )
+    assert conf.image_config is not None
+    assert conf.image_config.task == gemini_types.ImageTask.SVG_LAYERING
+    assert (conf.image_config.image_size, conf.image_config.aspect_ratio) == ('2K', '3:4')
+    assert conf.response_modalities == ['TEXT', 'IMAGE']
+    assert not conf.tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_id, image_search_option, expect_image_search',
+    [
+        ('gemini-nano-banana-3', True, True),
+        ('gemini-3.1-flash-image', True, True),
+        ('gemini-nano-banana-3', False, False),
+        # Models that do not declare `image_generation.image_search` keep plain web search.
+        ('gemini-3-pro-image', True, False),
+        ('gemini-4-neon', True, False),
+    ],
+)
+async def test_image_search_grounding_tool(
+    pipe_instance_fixture, models_yaml_config, model_id, image_search_option, expect_image_search
+):
+    pipe, _ = pipe_instance_fixture
+    conf, _ = await _build_task_config(
+        pipe,
+        model_id,
+        models_yaml_config,
+        None,
+        features={'google_search_tool': True},
+        IMAGE_SEARCH_GROUNDING=image_search_option,
+    )
+    assert conf.tools is not None
+    search = conf.tools[0].google_search
+    assert search is not None
+    if expect_image_search:
+        assert search.search_types == gemini_types.SearchTypes(
+            web_search=gemini_types.WebSearch(), image_search=gemini_types.ImageSearch()
+        )
+    else:
+        assert search.search_types is None
+
+
+def _png_part(data: bytes = b'png', **kwargs) -> gemini_types.Part:
+    return gemini_types.Part(inline_data=gemini_types.Blob(data=data, mime_type='image/png'), **kwargs)
+
+
+def test_upscale_sends_only_the_attached_images():
+    attached = _png_part(b'attached')
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='make a cat')]),
+        gemini_types.Content(role='model', parts=[_png_part(b'old', thought_signature=b'sig')]),
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='upscale this'), attached]),
+    ]
+    sent, status = contents_for_image_task('UPSCALE', contents)
+    assert sent == [gemini_types.Content(role='user', parts=[attached])]
+    assert status == 'Upscaling 1 image attached'
+
+
+def test_upscale_uses_the_images_of_the_latest_reply():
+    """Without attachments, the final (non-thought) images of the latest reply with images are upscaled."""
+    svg = gemini_types.Part(inline_data=gemini_types.Blob(data=b'<svg/>', mime_type='image/svg+xml'))
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='two layers')]),
+        gemini_types.Content(
+            role='model',
+            parts=[
+                _png_part(b'thought', thought=True),
+                gemini_types.Part(text='Here you go', thought_signature=b'sig-text'),
+                _png_part(b'layer0', thought_signature=b'sig0'),
+                _png_part(b'layer1', thought_signature=b'sig1'),
+                svg,
+            ],
+        ),
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='nice')]),
+        gemini_types.Content(role='model', parts=[gemini_types.Part(text='Thanks!')]),
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='upscale')]),
+    ]
+    sent, status = contents_for_image_task('UPSCALE', contents)
+    # The images are sent as plain user parts, without the reply's thought signatures.
+    assert sent == [gemini_types.Content(role='user', parts=[_png_part(b'layer0'), _png_part(b'layer1')])]
+    assert status == 'Upscaling 2 images from an earlier reply'
+
+
+def test_upscale_without_images_raises():
+    contents = [gemini_types.Content(role='user', parts=[gemini_types.Part(text='upscale')])]
+    with pytest.raises(ImageTaskError, match='needs an image'):
+        contents_for_image_task('UPSCALE', contents)
+
+
+def test_upscale_rejects_more_than_14_images():
+    contents = [gemini_types.Content(role='user', parts=[_png_part() for _ in range(15)])]
+    with pytest.raises(ImageTaskError, match='at most 14'):
+        contents_for_image_task('UPSCALE', contents)
+
+
+def test_svg_layering_sends_only_the_latest_message():
+    latest = gemini_types.Content(role='user', parts=[gemini_types.Part(text='a jazz poster')])
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='hi')]),
+        gemini_types.Content(role='model', parts=[gemini_types.Part(text='hello')]),
+        latest,
+    ]
+    sent, _ = contents_for_image_task('SVG_LAYERING', contents)
+    assert sent == [latest]
+
+
+@pytest.mark.asyncio
+async def test_svg_output_is_offered_as_a_download(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    url = '/api/v1/files/abc/content'
+    with patch.object(pipe, '_upload_image', AsyncMock(return_value=url)):
+        svg_md, _ = await pipe._process_image_part(
+            gemini_types.Blob(data=b'<svg/>', mime_type='image/svg+xml'),
+            {},
+            MagicMock(),  # type: ignore[arg-type]
+        )
+        png_md, _ = await pipe._process_image_part(
+            gemini_types.Blob(data=b'png', mime_type='image/png'),
+            {},
+            MagicMock(),  # type: ignore[arg-type]
+        )
+    assert f'[Download the layered SVG]({url})' in svg_md
+    assert not svg_md.lstrip().startswith('!')
+    assert png_md == f'![Generated Image]({url})'
 
 
 # endregion Test image generation config (Nano Banana 3)

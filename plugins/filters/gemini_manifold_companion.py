@@ -623,16 +623,18 @@ class Filter:
                                     if isinstance(sub_item, dict) and sub_item.get('type') in ('output_text', 'text'):
                                         sub_item['text'] = cited_text
 
-            # Emit status event with search queries before resolving URLs
-            if stored_metadata.web_search_queries:
-                event_emitter.emit_grounding_queries(stored_metadata.web_search_queries)
+            # Emit status event with search queries (web and image search) before resolving URLs
+            queries = (stored_metadata.web_search_queries or []) + (stored_metadata.image_search_queries or [])
+            if queries:
+                event_emitter.emit_grounding_queries(queries)
             else:
                 log.debug('Grounding metadata does not contain any search queries.')
 
-            # Emit sources to the front-end.
-            gs_supports = stored_metadata.grounding_supports
+            # Emit sources to the front-end. Image responses can have sources without grounding supports
+            # (supports link text segments to sources), and image search sources must always be linked.
+            gs_supports = stored_metadata.grounding_supports or []
             gs_chunks = stored_metadata.grounding_chunks
-            if gs_supports and gs_chunks:
+            if gs_chunks:
                 await self._resolve_and_emit_sources(
                     grounding_chunks=gs_chunks,
                     supports=gs_supports,
@@ -642,7 +644,7 @@ class Filter:
                 event_emitter.emit_status('This response was grounded with a Google tool', done=True)
             else:
                 msg = (
-                    "Grounding metadata was found but it's missing grounding supports or chunks."
+                    "Grounding metadata was found but it's missing grounding chunks."
                     ' The response is likely not grounded.'
                 )
                 log.info(msg)
@@ -799,6 +801,9 @@ class Filter:
                 uri = web_info.uri
             elif (maps_info := g_c.maps) and maps_info.uri:
                 uri = maps_info.uri
+            elif (image_info := g_c.image) and image_info.source_uri:
+                # Image search results are attributed to the page that contains the image, not the image file.
+                uri = image_info.source_uri
 
             if uri:
                 initial_metadatas.append((i, uri))
@@ -882,6 +887,10 @@ class Filter:
                     title = maps_info.title or 'N/A'
                     place_id = maps_info.place_id or 'N/A'
                     content_parts.append(f'Title: {title}\nPlace ID: {place_id}')
+                elif image_info := chunk.image:
+                    title = image_info.title or 'N/A'
+                    domain = image_info.domain or 'N/A'
+                    content_parts.append(f'Image search result\nTitle: {title}\nDomain: {domain}')
 
                 supported_segments = chunk_index_to_segments.get(i)
                 if supported_segments:

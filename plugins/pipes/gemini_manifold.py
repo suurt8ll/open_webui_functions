@@ -866,6 +866,76 @@ class MaskedEditPreparer:
 # endregion Masked image editing
 
 
+# region Image tasks
+
+
+class ImageTaskError(Exception):
+    """A request for an image task (IMAGE_TASK) that cannot be sent. The message is shown to the user."""
+
+
+# Direct upsampling takes 1 to 14 images and nothing else.
+MAX_UPSCALE_IMAGES: Final = 14
+
+
+def _is_raster_image_part(part: types.Part) -> bool:
+    """Whether a part holds an image the model can take as input (SVG is an output format only)."""
+    mime_type = (part.inline_data.mime_type if part.inline_data else None) or (
+        part.file_data.mime_type if part.file_data else None
+    )
+    return bool(mime_type and mime_type.startswith('image/') and 'svg' not in mime_type)
+
+
+def _latest_model_images(contents: list[types.Content]) -> list[types.Part]:
+    """Returns the generated (non-thought) images of the latest model turn that has any, as plain new parts."""
+    for content in reversed(contents):
+        if content.role != 'model':
+            continue
+        images = [
+            types.Part(inline_data=part.inline_data, file_data=part.file_data)
+            for part in content.parts or []
+            if not part.thought and _is_raster_image_part(part)
+        ]
+        if images:
+            return images
+    return []
+
+
+def contents_for_image_task(image_task: str, contents: list[types.Content]) -> tuple[list[types.Content], str]:
+    """Reshapes the conversation for an image task. Returns the contents to send and a status message.
+
+    - `SVG_LAYERING` is single-turn only, so only the latest user message is sent.
+    - `UPSCALE` takes image-only input (text is a 400). It upscales the images attached to the latest message, or
+      else the images of the latest reply that has any; they are sent as a single image-only user turn.
+    """
+    if not contents or contents[-1].role != 'user':
+        raise ImageTaskError('There is no user message to send.')
+    latest = contents[-1]
+
+    if image_task == 'SVG_LAYERING':
+        if len(contents) > 1:
+            log.info(f'Layered SVG generation is single-turn; not sending the {len(contents) - 1} earlier turns.')
+        return [latest], 'Generating a layered SVG from your latest message only'
+
+    images = [part for part in latest.parts or [] if _is_raster_image_part(part)]
+    source = 'attached'
+    if not images:
+        images = _latest_model_images(contents[:-1])
+        source = 'from an earlier reply'
+    if not images:
+        raise ImageTaskError(
+            'Upscaling needs an image: attach one to your message, or send it after a reply with a generated image.'
+        )
+    if len(images) > MAX_UPSCALE_IMAGES:
+        raise ImageTaskError(f'Upscaling takes at most {MAX_UPSCALE_IMAGES} images, but {len(images)} were found.')
+    if any(part.text for part in latest.parts or []):
+        log.info('Upscaling takes images only; the text of the message is not sent.')
+    count = f'{len(images)} image' + ('s' if len(images) > 1 else '')
+    return [types.Content(role='user', parts=images)], f'Upscaling {count} {source}'
+
+
+# endregion Image tasks
+
+
 class GeminiContentBuilder:
     """Builds a list of `google.genai.types.Content` objects from the OWUI's body payload."""
 
@@ -2042,6 +2112,20 @@ _VALVE_DESCRIPTIONS: Final[dict[str, str]] = {
         "If set to `None`, the field is not sent and Google's backend uses `AUTO`."
         ' Ignored for models that do not declare `image_generation.background` in the model config.'
     ),
+    'IMAGE_TASK': (
+        'Special image task, on models that support it (e.g. Nano Banana 3):\n'
+        '- `UPSCALE`: upscale the images attached to the latest message (or, if none are attached, the images'
+        ' generated in the previous reply) to `IMAGE_RESOLUTION` (`2K`, `4K` or `8K`; `2K` if unset)'
+        ' without changing their content. The message text is not sent.\n'
+        '- `SVG_LAYERING`: generate a layered, editable SVG plus a PNG preview. Only the latest message is sent.\n\n'
+        'Tools such as Google Search are turned off for these tasks. Meant to be set as a custom parameter'
+        ' on a workspace model (e.g. an "Upscaler" model built on Nano Banana 3).'
+    ),
+    'IMAGE_SEARCH_GROUNDING': (
+        'When Google Search grounding is on, also let image models that support it search for images'
+        ' (Nano Banana 3, Nano Banana 2.1, Gemini 3.1 Flash Image) and use them as visual context.\n\n'
+        'Each search query is billed. Image search cannot be used to search for people.'
+    ),
     'IMAGE_ASPECT_RATIO': (
         'Aspect ratio for image generation.\n\n'
         "If set to `None`, Google's backend uses its default value (matching aspect ratio for image editing,"
@@ -2092,6 +2176,8 @@ class _SharedValves(BaseModel):
     MAPS_GROUNDING_COORDINATES: str | None = _admin_field('MAPS_GROUNDING_COORDINATES')
     IMAGE_RESOLUTION: Literal['512PX', '1K', '2K', '4K', '8K'] | None = _admin_field('IMAGE_RESOLUTION')
     IMAGE_BACKGROUND: Literal['AUTO', 'TRANSPARENT', 'OPAQUE'] | None = _admin_field('IMAGE_BACKGROUND')
+    IMAGE_TASK: Literal['UPSCALE', 'SVG_LAYERING'] | None = _admin_field('IMAGE_TASK')
+    IMAGE_SEARCH_GROUNDING: bool = _admin_field('IMAGE_SEARCH_GROUNDING', False)
     IMAGE_ASPECT_RATIO: (
         Literal[
             '1:1',
@@ -2186,9 +2272,9 @@ class _SharedValves(BaseModel):
             f'Invalid type for THINKING_CONFIG_RULES: {type(v).__name__}. Expected int (>= -1), str, or None.'
         )
 
-    @field_validator('IMAGE_BACKGROUND', mode='before')
+    @field_validator('IMAGE_BACKGROUND', 'IMAGE_TASK', mode='before')
     @classmethod
-    def normalize_image_background(cls, v: Any) -> Any:
+    def normalize_image_enum(cls, v: Any) -> Any:
         """Accepts `transparent`/`Transparent` etc. (chat params are typed by hand) by upper-casing strings."""
         return v.strip().upper() if isinstance(v, str) else v
 
@@ -2815,8 +2901,12 @@ class Pipe:
         return False
 
     @staticmethod
-    def _needs_non_streaming_call(is_image_model: bool, image_resolution: str | None) -> bool:
+    def _needs_non_streaming_call(
+        is_image_model: bool, image_resolution: str | None, image_task: str | None = None
+    ) -> bool:
         """Whether a request must use the non-streaming SDK call because it asks for a high-resolution image.
+
+        Image tasks always do: upscaling outputs at least 2K, and layered SVG output is one large part.
 
         google-genai<3.8 read streamed SSE lines with a 4 MiB line limit, so a high-resolution image
         (one base64 line) raised aiohttp's "chunk too big" error. 3.8 splits lines itself without a limit,
@@ -2824,7 +2914,7 @@ class Pipe:
         Only image models are affected: IMAGE_RESOLUTION is a global option and must not turn off
         streaming for text models.
         """
-        return is_image_model and image_resolution in ('2K', '4K', '8K')
+        return bool(image_task) or (is_image_model and image_resolution in ('2K', '4K', '8K'))
 
     @staticmethod
     def _parse_gemini_version(model_id: str) -> float:
@@ -2948,6 +3038,114 @@ class Pipe:
         return image_cfg if isinstance(image_cfg, dict) else {}
 
     @staticmethod
+    def _check_thinking_level(
+        model_id: str, config: dict, level: str | None, event_emitter: EventEmitter
+    ) -> str | None:
+        """Drops a thinking level the model does not support, so the API uses the model's default level.
+
+        Models can list the levels they support in `thinking_levels` (e.g. Nano Banana 3 takes MINIMAL, MEDIUM and
+        HIGH); models without the list get any level.
+        """
+        allowed = (config.get(model_id) or {}).get('thinking_levels')
+        if level is None or not isinstance(allowed, list) or level in allowed:
+            return level
+        _log_and_toast(
+            event_emitter,
+            f"Thinking level '{level}' is not supported by '{model_id}' (supported: {', '.join(allowed)}). "
+            "Using the model's default level.",
+        )
+        return None
+
+    @staticmethod
+    def _resolve_image_task(
+        model_id: str, image_cfg: dict[str, Any], image_task: str | None, event_emitter: EventEmitter
+    ) -> str | None:
+        """Returns IMAGE_TASK if the model declares it in `image_generation.tasks`, else None."""
+        if not image_task:
+            return None
+        if not image_cfg:
+            log.debug(f"Model '{model_id}' is not an image model; ignoring IMAGE_TASK={image_task}.")
+            return None
+        tasks = image_cfg.get('tasks')
+        if not isinstance(tasks, list) or image_task not in tasks:
+            _log_and_toast(
+                event_emitter, f"Model '{model_id}' does not support IMAGE_TASK {image_task}; generating normally."
+            )
+            return None
+        return image_task
+
+    @staticmethod
+    def _build_upscale_image_config(options: ResolvedOptions, event_emitter: EventEmitter) -> types.ImageConfig:
+        """ImageConfig for direct upsampling: the task and the target size only.
+
+        Upsampling keeps each input's aspect ratio (sending one is a 400) and supports 2K, 4K and 8K, defaulting to 2K.
+        The background is left to the API default (AUTO), which decides from the input's alpha channel.
+        """
+        image_config_kwargs: dict[str, Any] = {'task': 'UPSCALE'}
+        resolution = options.IMAGE_RESOLUTION
+        if resolution in ('2K', '4K', '8K'):
+            image_config_kwargs['image_size'] = resolution
+        elif resolution:
+            _log_and_toast(
+                event_emitter,
+                f'Upscaling supports 2K, 4K and 8K; ignoring IMAGE_RESOLUTION {resolution} and upscaling to 2K.',
+                'info',
+            )
+        if options.IMAGE_ASPECT_RATIO:
+            log.info(
+                f"Upscaling keeps each image's aspect ratio; ignoring IMAGE_ASPECT_RATIO {options.IMAGE_ASPECT_RATIO}."
+            )
+        return types.ImageConfig(**image_config_kwargs)
+
+    @staticmethod
+    def _build_task_image_config(
+        model_id: str,
+        image_cfg: dict[str, Any],
+        options: ResolvedOptions,
+        event_emitter: EventEmitter,
+        image_task: str | None,
+    ) -> types.ImageConfig | None:
+        """Builds the ImageConfig for an image model, with `task` set when an IMAGE_TASK is requested."""
+        if image_task == 'UPSCALE':
+            return Pipe._build_upscale_image_config(options, event_emitter)
+        image_config = Pipe._build_image_config(model_id, image_cfg, options, event_emitter)
+        if image_task:
+            image_config = (image_config or types.ImageConfig()).model_copy(update={'task': image_task})
+        return image_config
+
+    @staticmethod
+    def _finish_image_task_config(
+        gen_content_conf: types.GenerateContentConfig, image_task: str, features: dict, event_emitter: EventEmitter
+    ) -> types.GenerateContentConfig:
+        """Final config changes for an image task: tools are not supported, and upscaling returns images only."""
+        if features.get('google_search_tool') or features.get('google_code_execution'):
+            _log_and_toast(event_emitter, f'Tools are not supported with IMAGE_TASK {image_task}; turned off.')
+        if image_task == 'UPSCALE':
+            gen_content_conf.response_modalities = ['IMAGE']
+        return gen_content_conf
+
+    @classmethod
+    def _build_google_search(
+        cls, model_id: str, config: dict, options: ResolvedOptions, is_vertex_ai: bool = False
+    ) -> types.GoogleSearch:
+        """Google Search tool, with image search added when IMAGE_SEARCH_GROUNDING is on and the model supports it.
+
+        Image search is only sent on the Gemini Developer API, the API it is documented for.
+        """
+        if not options.IMAGE_SEARCH_GROUNDING:
+            return types.GoogleSearch()
+        if is_vertex_ai:
+            log.info('IMAGE_SEARCH_GROUNDING is only used with the Gemini Developer API; using web search only.')
+            return types.GoogleSearch()
+        if cls._get_image_generation_config(model_id, config).get('image_search') is not True:
+            log.info(f"Model '{model_id}' does not declare `image_generation.image_search`; using web search only.")
+            return types.GoogleSearch()
+        log.info('Google Search grounding uses web search and image search.')
+        return types.GoogleSearch(
+            search_types=types.SearchTypes(web_search=types.WebSearch(), image_search=types.ImageSearch())
+        )
+
+    @staticmethod
     def _build_image_config(
         model_id: str,
         image_cfg: dict[str, Any],
@@ -3033,8 +3231,12 @@ class Pipe:
         options: ResolvedOptions,
         config: dict,
         event_emitter: EventEmitter,
+        image_task: str | None = None,
     ) -> types.GenerateContentConfig:
-        """Assembles the GenerateContentConfig for a Gemini API request using ResolvedOptions."""
+        """Assembles the GenerateContentConfig for a Gemini API request using ResolvedOptions.
+
+        `image_task` is an IMAGE_TASK the model supports (see `_resolve_image_task`), or None.
+        """
         features = __metadata__.get('features', {}) or {}
         is_vertex_ai = __metadata__.get('is_vertex_ai', False)
 
@@ -3053,6 +3255,9 @@ class Pipe:
             is_thinking_model = config[model_id].get('capabilities', {}).get('thinking', False)
 
         log.debug(f"Model '{model_id}' is classified as a reasoning model: {bool(is_thinking_model)}. ")
+        if is_thinking_model and image_task == 'UPSCALE':
+            log.info('Thinking has no effect on upscaling; not sending a thinking config.')
+            is_thinking_model = False
 
         if is_thinking_model:
             # Resolved THINKING_CONFIG_RULES from options hierarchy
@@ -3084,6 +3289,7 @@ class Pipe:
                     f"Clearing requested thinking level '{chosen_level}'."
                 )
                 chosen_level = None
+            chosen_level = self._check_thinking_level(model_id, config, chosen_level, event_emitter)
 
             thinking_kwargs: dict[str, Any] = {'include_thoughts': options.SHOW_THINKING_SUMMARY}
 
@@ -3129,9 +3335,12 @@ class Pipe:
         if is_image_model:
             gen_content_conf.response_modalities.append('IMAGE')
 
-            gen_content_conf.image_config = self._build_image_config(
-                model_id, self._get_image_generation_config(model_id, config), options, event_emitter
+            gen_content_conf.image_config = self._build_task_image_config(
+                model_id, self._get_image_generation_config(model_id, config), options, event_emitter, image_task
             )
+
+        if image_task:
+            return self._finish_image_task_config(gen_content_conf, image_task, features, event_emitter)
 
         gen_content_conf.tools = []
 
@@ -3141,7 +3350,9 @@ class Pipe:
                 gen_content_conf.tools.append(types.Tool(enterprise_web_search=types.EnterpriseWebSearch()))
             else:
                 log.info('Using grounding with Google Search as a Tool.')
-                gen_content_conf.tools.append(types.Tool(google_search=types.GoogleSearch()))
+                gen_content_conf.tools.append(
+                    types.Tool(google_search=self._build_google_search(model_id, config, options, is_vertex_ai))
+                )
 
         # NB: It is not possible to use both Search and Code execution at the same time,
         # however, it can be changed later, so let's just handle it as a common error
@@ -3287,6 +3498,12 @@ class Pipe:
         )
 
         model_id = __metadata__.get('canonical_model_id', '')
+        image_cfg = self._get_image_generation_config(model_id, model_config)
+        image_task = (
+            None
+            if __metadata__.get('task')
+            else self._resolve_image_task(model_id, image_cfg, options.IMAGE_TASK, event_emitter)
+        )
 
         # 3. Content Builder (Re-uploads files if client changed)
         builder = GeminiContentBuilder(
@@ -3296,15 +3513,18 @@ class Pipe:
             event_emitter=event_emitter,
             options=options,
             files_api_manager=files_api_manager,
-            masked_editing=self._get_image_generation_config(model_id, model_config).get('masked_editing') is True,
+            masked_editing=image_task is None and image_cfg.get('masked_editing') is True,
         )
 
         event_emitter.emit_status('Preparing request...')
         contents = await builder.build_contents()
+        if image_task:
+            contents, task_status = contents_for_image_task(image_task, contents)
+            event_emitter.emit_status(f'{task_status}...')
 
         # 4. Configuration Building
         gen_content_conf = await self._build_gen_content_config(
-            body, __metadata__, options, model_config, event_emitter
+            body, __metadata__, options, model_config, event_emitter, image_task
         )
         gen_content_conf.system_instruction = builder.system_prompt
 
@@ -3327,11 +3547,12 @@ class Pipe:
         is_streaming_request = body.get('stream', True)
         use_streaming_api = is_streaming_request
 
-        # High-resolution images use a non-streaming SDK call; the result is still yielded as a stream to OWUI.
-        if use_streaming_api and self._needs_non_streaming_call(is_image_model, options.IMAGE_RESOLUTION):
+        # High-resolution images and image tasks use a non-streaming SDK call; the result is still yielded as a
+        # stream to OWUI.
+        if use_streaming_api and self._needs_non_streaming_call(is_image_model, options.IMAGE_RESOLUTION, image_task):
             log.info(
-                f'Forcing non-streaming SDK call due to {options.IMAGE_RESOLUTION} resolution '
-                "to avoid GenAI SDK 'chunk too big' errors."
+                f'Forcing non-streaming SDK call (IMAGE_TASK {image_task}, resolution {options.IMAGE_RESOLUTION}): '
+                'image responses arrive in one chunk.'
             )
             use_streaming_api = False
 
@@ -3717,11 +3938,13 @@ class Pipe:
         else:
             log.warning('Image part has no mime_type or data, cannot upload image. Returning a placeholder message.')
 
-        markdown_text = (
-            f'![Generated Image]({image_url})'
-            if image_url
-            else '*An error occurred while trying to store this model generated image.*'
-        )
+        if not image_url:
+            markdown_text = '*An error occurred while trying to store this model generated image.*'
+        elif 'svg' in (mime_type or ''):
+            # Layered SVG output comes with a PNG preview that is shown inline, so the SVG is offered as a download.
+            markdown_text = f'\n\n[Download the layered SVG]({image_url})\n\n'
+        else:
+            markdown_text = f'![Generated Image]({image_url})'
         return markdown_text, image_url
 
     async def _upload_image(
