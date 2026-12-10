@@ -18,6 +18,7 @@ import copy
 import datetime as dt
 import difflib
 import fnmatch
+import html
 import importlib.metadata
 import io
 import json
@@ -39,7 +40,7 @@ from typing import (
     get_args,
     get_origin,
 )
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 import aiofiles
 import pydantic_core
@@ -973,6 +974,56 @@ def _format_mb(size: int) -> str:
 
 
 # endregion Request size
+
+
+# region Search suggestions
+_SUGGESTIONS_LABEL: Final = 'Google Search suggestions:'
+# The links ("chips") in Google's Search Suggestions HTML: <a class="chip" href="URL">query</a>.
+_SUGGESTION_LINK: Final = re.compile(r'<a\b[^>]*?\bhref="([^"]*)"[^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+
+
+def _is_google_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').lower()
+    return parsed.scheme == 'https' and (host == 'google.com' or host.endswith('.google.com'))
+
+
+def _markdown_link(text: str, url: str) -> str:
+    text = re.sub(r'([\\\[\]])', r'\\\1', ' '.join(text.split()))
+    url = url.replace(' ', '%20').replace('(', '%28').replace(')', '%29')
+    return f'[{text}]({url})'
+
+
+def search_suggestions_markdown(metadata: types.GroundingMetadata) -> str:
+    """
+    Returns Google's Search Suggestions for a grounded reply as one line of Markdown links, or '' if it has none.
+
+    The Gemini API terms require showing the suggestions (`searchEntryPoint.renderedContent`) with a grounded reply,
+    and that using one takes the user straight to its Google Search results page. Open WebUI cannot do both with
+    Google's HTML: it only shows HTML in a sandboxed iframe (an embed, drawn above the reply), and a page opened
+    from that sandbox stays sandboxed, which Google Search refuses to load. So each suggestion is shown as a plain
+    link under the reply, with Google's own text and URL; only the styling is lost.
+    """
+    entry_point = metadata.search_entry_point
+    if not (entry_point and entry_point.rendered_content):
+        return ''
+    links: list[tuple[str, str]] = []
+    for href, inner in _SUGGESTION_LINK.findall(entry_point.rendered_content):
+        text = html.unescape(re.sub(r'<[^>]+>', '', inner)).strip()
+        url = html.unescape(href).strip()
+        if text and _is_google_url(url):
+            links.append((text, url))
+    if not links:
+        # The HTML has no links we recognize (Google may have changed it); link the search queries instead.
+        log.warning('No links found in the Search Suggestions HTML; linking the search queries instead.')
+        queries = (metadata.web_search_queries or []) + (metadata.image_search_queries or [])
+        links = [(q, f'https://www.google.com/search?q={quote_plus(q)}') for q in queries if q.strip()]
+    if not links:
+        return ''
+    return f'{_SUGGESTIONS_LABEL} ' + ' · '.join(_markdown_link(text, url) for text, url in links)
+
+
+# endregion Search suggestions
 
 
 class GeminiContentBuilder:
@@ -3881,6 +3932,12 @@ class Pipe:
                         structured_chunk = {'choices': [{'delta': payload}]}
                         yield structured_chunk
 
+            # Google's Search Suggestions end a grounded reply. As the reply's last text they are part of
+            # `original_content` (so they are not taken for a user's edit), but not of the parts sent back to the model.
+            if suggestions := self._search_suggestions_text(final_response_chunk, __metadata__):
+                content_parts_text.append(suggestions)
+                yield {'choices': [{'delta': {'content': suggestions}}]}
+
         except Exception as e:
             error_occurred = True
             error_msg = f'Response processing ended with error: {e}'
@@ -4698,6 +4755,15 @@ class Pipe:
             log.debug(f"Feature '{filter_id}' is available but not enabled by the front-end toggle for this request.")
 
         return (True, is_toggled_on)
+
+    def _search_suggestions_text(self, response: types.GenerateContentResponse | None, __metadata__: Metadata) -> str:
+        """The text that puts Google's Search Suggestions under a grounded reply, or '' if there is nothing to add."""
+        if not response or __metadata__.get('task'):
+            return ''
+        candidate = self._get_first_candidate(response.candidates)
+        metadata = candidate.grounding_metadata if candidate else None
+        line = search_suggestions_markdown(metadata) if metadata else ''
+        return f'\n\n---\n{line}' if line else ''
 
     def _get_first_candidate(self, candidates: list[types.Candidate] | None) -> types.Candidate | None:
         """Selects the first candidate, logging a warning if multiple exist."""

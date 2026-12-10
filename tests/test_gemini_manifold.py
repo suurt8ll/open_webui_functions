@@ -58,6 +58,7 @@ from plugins.pipes.gemini_manifold import (
     _resolve_options,
     contents_for_image_task,
     estimate_request_size,
+    search_suggestions_markdown,
 )  # gemini_types is google.genai.types
 from plugins.pipes.gemini_manifold import (
     ResolvedOptions as PipeResolvedOptions,
@@ -1914,3 +1915,107 @@ async def test_fit_request_size_keeps_file_inline_when_upload_fails(pipe_instanc
 
 
 # endregion Test request size (Files API offload)
+
+
+# region Test search suggestions
+_RENDERED_SUGGESTIONS = (
+    '<style>.chip { border: 1px solid; }</style>'
+    '<div class="container"><svg class="logo-light"><path d="M0 0"/></svg><div class="carousel">'
+    '<a class="chip" href="https://www.google.com/search?q=euro+2024&amp;client=app-vertex-grounding">euro 2024</a>\n'
+    '<a class="chip" href="https://www.google.com/search?q=%22final%22+score+(2024)">&quot;final&quot; [score]</a>'
+    '</div></div>'
+)
+_SUGGESTIONS_LINE = (
+    'Google Search suggestions: '
+    '[euro 2024](https://www.google.com/search?q=euro+2024&client=app-vertex-grounding)'
+    ' · ["final" \\[score\\]](https://www.google.com/search?q=%22final%22+score+%282024%29)'
+)
+
+
+def _grounding_metadata(rendered_content: str | None, queries: list[str] | None = None):
+    entry_point = None if rendered_content is None else gemini_types.SearchEntryPoint(rendered_content=rendered_content)
+    return gemini_types.GroundingMetadata(web_search_queries=queries, search_entry_point=entry_point)
+
+
+def test_search_suggestions_markdown_links_to_googles_results_pages():
+    """Each of Google's suggestions becomes a link with Google's own text and URL."""
+    assert search_suggestions_markdown(_grounding_metadata(_RENDERED_SUGGESTIONS, ['q'])) == _SUGGESTIONS_LINE
+
+
+@pytest.mark.parametrize('rendered_content', [None, ''])
+def test_search_suggestions_markdown_is_empty_without_suggestions(rendered_content):
+    """Search queries alone are not suggestions: Google sends the suggestions only with grounded replies."""
+    assert search_suggestions_markdown(_grounding_metadata(rendered_content, ['q'])) == ''
+
+
+def test_search_suggestions_markdown_skips_links_to_other_sites():
+    html = (
+        '<a class="chip" href="https://example.com/search?q=a">a</a>'
+        '<a class="chip" href="javascript:alert(1)">b</a>'
+        '<a class="chip" href="https://www.google.com.evil.example/search?q=c">c</a>'
+        '<a class="chip" href="https://www.google.com/search?q=d">d</a>'
+    )
+    line = search_suggestions_markdown(_grounding_metadata(html))
+    assert line == 'Google Search suggestions: [d](https://www.google.com/search?q=d)'
+
+
+def test_search_suggestions_markdown_falls_back_to_the_search_queries():
+    """If Google changes the suggestions HTML so that no link is found, the queries are linked instead."""
+    metadata = _grounding_metadata('<div>new format</div>', ['euro 2024 final', 'trophy & cup'])
+    assert search_suggestions_markdown(metadata) == (
+        'Google Search suggestions: [euro 2024 final](https://www.google.com/search?q=euro+2024+final)'
+        ' · [trophy & cup](https://www.google.com/search?q=trophy+%26+cup)'
+    )
+
+
+async def _run_response_processor(pipe, chunks, metadata):
+    """Runs the pipe's response processor over API response chunks and returns what it yields."""
+
+    async def stream():
+        for chunk in chunks:
+            yield chunk
+
+    mock_chats_module.Chats.upsert_message_to_chat_by_id_and_message_id = AsyncMock()
+    with (
+        patch.object(pipe, '_get_usage_data', return_value=None),
+        patch.object(pipe, '_do_post_processing', new=AsyncMock()),
+    ):
+        return [item async for item in pipe._unified_response_processor(stream(), MagicMock(), MagicMock(), metadata)]
+
+
+def _grounded_chunks():
+    def chunk(text, grounding_metadata=None):
+        content = gemini_types.Content(role='model', parts=[gemini_types.Part(text=text)])
+        return gemini_types.GenerateContentResponse(
+            candidates=[gemini_types.Candidate(content=content, grounding_metadata=grounding_metadata)]
+        )
+
+    return [chunk('The final was '), chunk('in Berlin.', _grounding_metadata(_RENDERED_SUGGESTIONS, ['q']))]
+
+
+@pytest.mark.asyncio
+async def test_search_suggestions_end_a_grounded_reply():
+    """The suggestions are the last piece of the reply and part of `original_content`, but not of the stored parts.
+
+    The stored parts are what goes back to the model. `original_content` is what the reply is compared with to tell
+    whether the user edited it, so the suggestions must be in it.
+    """
+    yielded = await _run_response_processor(Pipe(), _grounded_chunks(), {'chat_id': 'c1', 'message_id': 'm1'})
+    deltas = [item['choices'][0]['delta']['content'] for item in yielded if 'choices' in item]
+    assert deltas == ['The final was ', 'in Berlin.', f'\n\n---\n{_SUGGESTIONS_LINE}']
+
+    stored = mock_chats_module.Chats.upsert_message_to_chat_by_id_and_message_id.call_args.kwargs['message']
+    assert stored['original_content'] == f'The final was in Berlin.\n\n---\n{_SUGGESTIONS_LINE}'
+    assert [part['text'] for part in stored['gemini_parts']] == ['The final was ', 'in Berlin.']
+
+
+@pytest.mark.asyncio
+async def test_search_suggestions_are_not_added_to_task_replies():
+    """Titles, tags and other Open WebUI tasks are not shown as replies."""
+    metadata = {'chat_id': 'c1', 'message_id': 'm1', 'task': 'title_generation'}
+    yielded = await _run_response_processor(Pipe(), _grounded_chunks(), metadata)
+    deltas = [item['choices'][0]['delta']['content'] for item in yielded if 'choices' in item]
+    assert deltas == ['The final was ', 'in Berlin.']
+
+
+# endregion Test search suggestions
