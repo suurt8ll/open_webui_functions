@@ -49,7 +49,7 @@ The pipe recognizes the mask by its file name. In temporary chats, where files h
 -   There is no zoom or pan; for fine detail, use a bigger window.
 -   The painter is always dark, whatever Open WebUI's theme.
 -   If image compression is on in Open WebUI (user settings or the admin's image compression size), Open WebUI shrinks both files before uploading them. The mask still lines up, but the model edits the smaller image.
--   Attaching depends on the markup of Open WebUI's message box. It was tested with Open WebUI 0.12.2; if a later version changes it, the painter shows an error instead of attaching.
+-   Attaching depends on the markup of Open WebUI's message box. It was tested with Open WebUI 0.12.2 and 0.14.0; if a later version changes it, the painter shows an error instead of attaching.
 
 ## Troubleshooting
 
