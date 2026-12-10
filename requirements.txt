@@ -15,4 +15,5 @@ xxhash
 google-cloud-storage
 google-api-core
 pyyaml
+pillow
 watchfiles
