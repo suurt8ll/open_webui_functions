@@ -1,10 +1,15 @@
+import base64
+import io
 import sys
+from pathlib import Path
 from typing import cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 import pytest_asyncio
+import yaml
 from aiocache.base import BaseCache
+from PIL import Image
 
 # --- Mock problematic Open WebUI modules BEFORE they are imported by your plugin ---
 mock_chats_module = MagicMock()
@@ -42,10 +47,21 @@ from plugins.filters.gemini_manifold_companion import (
     _resolve_options as _companion_resolve_options,
 )
 from plugins.pipes.gemini_manifold import (
+    FilesAPIError,
     GeminiContentBuilder,
+    ImageInput,
+    ImageTaskError,
+    MaskedEditError,
+    MaskedEditPlan,
+    MaskedEditPreparer,
     Pipe,
     _resolve_options,
+    contents_for_image_task,
+    estimate_request_size,
 )  # gemini_types is google.genai.types
+from plugins.pipes.gemini_manifold import (
+    ResolvedOptions as PipeResolvedOptions,
+)
 from plugins.pipes.gemini_manifold import (
     types as gemini_types,
 )
@@ -998,6 +1014,29 @@ def test_companion_admin_only_fields_empty(companion_filter_fixture):
 # endregion Test companion filter `_resolve_options`
 
 
+@pytest.mark.asyncio
+async def test_companion_emits_image_search_sources_without_supports(companion_filter_fixture):
+    """Image search sources link to the page containing the image, even when the response has no supports."""
+    f = companion_filter_fixture
+    emitter = MagicMock()
+    chunks = [
+        gemini_types.GroundingChunk(
+            image=gemini_types.GroundingChunkImage(
+                source_uri='https://example.com/butterflies',
+                image_uri='https://example.com/img/timareta.jpg',
+                title='Timareta butterflies',
+                domain='example.com',
+            )
+        ),
+        gemini_types.GroundingChunk(web=gemini_types.GroundingChunkWeb(uri='https://example.org/', title='org')),
+    ]
+    await f._resolve_and_emit_sources(grounding_chunks=chunks, supports=[], emitter=emitter, valves=f.valves)
+    emitter.emit_sources.assert_called_once()
+    source = emitter.emit_sources.call_args.args[0]
+    assert [m['source'] for m in source['metadata']] == ['https://example.com/butterflies', 'https://example.org/']
+    assert 'Image search result' in source['document'][0]
+
+
 # region Test THINKING_CONFIG_RULES thinking levels
 
 
@@ -1027,6 +1066,716 @@ def test_resolve_thinking_config_xhigh(rules):
 # endregion Test THINKING_CONFIG_RULES thinking levels
 
 
+# region Test image generation config (Nano Banana 3)
+_MODELS_YAML_PATH = Path(__file__).resolve().parents[1] / 'plugins' / 'pipes' / 'gemini_models.yaml'
+
+
+@pytest.fixture(scope='module')
+def models_yaml_config() -> dict:
+    with _MODELS_YAML_PATH.open(encoding='utf-8') as f:
+        return yaml.safe_load(f)
+
+
+async def _build_config(pipe: Pipe, model_id: str, config: dict, body: dict | None = None, **option_overrides):
+    """Runs Pipe._build_gen_content_config for `model_id` with toggle filters reported as unavailable."""
+    options = PipeResolvedOptions(**{**pipe.valves.model_dump(), **option_overrides})
+    metadata = {'canonical_model_id': model_id, 'features': {}}
+    with patch.object(pipe, '_get_toggleable_feature_status', AsyncMock(return_value=(False, False))):
+        return await pipe._build_gen_content_config(body or {}, metadata, options, config, MagicMock())  # type: ignore[arg-type]
+
+
+def test_nano_banana_3_yaml_entry(models_yaml_config):
+    entry = models_yaml_config['gemini-nano-banana-3']
+    assert entry['capabilities']['image_generation'] is True
+    image_cfg = entry['image_generation']
+    assert image_cfg['resolutions'] == ['1K', '2K', '4K', '8K']
+    assert image_cfg['background'] is True
+    assert image_cfg['masked_editing'] is True
+    assert entry['pricing']['image_output'][0]['price_per_million'] == 30.0
+
+
+@pytest.mark.parametrize('value', ['transparent', ' Transparent ', 'TRANSPARENT'])
+def test_image_background_option_is_case_insensitive(value):
+    assert Pipe.Valves(IMAGE_BACKGROUND=value).IMAGE_BACKGROUND == 'TRANSPARENT'
+
+
+def test_image_background_option_rejects_unknown_value():
+    with pytest.raises(ValueError):
+        Pipe.Valves(IMAGE_BACKGROUND='checkerboard')
+
+
+def test_image_background_chat_param_resolves(pipe_instance_fixture):
+    """A hand-typed chat param (`image_background: transparent`) reaches the resolved options."""
+    pipe, _ = pipe_instance_fixture
+    options = _resolve_options(pipe.valves, None, USER_EMAIL_REGULAR, {'image_background': 'transparent'}, {})  # type: ignore[arg-type]
+    assert options.IMAGE_BACKGROUND == 'TRANSPARENT'
+
+
+@pytest.mark.asyncio
+async def test_nano_banana_3_config_sends_8k_and_background(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf = await _build_config(
+        pipe,
+        'gemini-nano-banana-3',
+        models_yaml_config,
+        body={'max_tokens': 1000},
+        IMAGE_RESOLUTION='8K',
+        IMAGE_BACKGROUND='TRANSPARENT',
+    )
+    assert conf.response_modalities == ['TEXT', 'IMAGE']
+    assert conf.image_config is not None
+    assert conf.image_config.image_size == '8K'
+    assert conf.image_config.background == gemini_types.Background.TRANSPARENT
+    # Image models never get max_output_tokens.
+    assert conf.max_output_tokens is None
+
+
+@pytest.mark.asyncio
+async def test_background_not_sent_to_models_without_support(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf = await _build_config(
+        pipe, 'gemini-nano-banana-2.1', models_yaml_config, IMAGE_RESOLUTION='2K', IMAGE_BACKGROUND='TRANSPARENT'
+    )
+    assert conf.image_config is not None
+    assert conf.image_config.image_size == '2K'
+    assert conf.image_config.background is None
+
+
+@pytest.mark.asyncio
+async def test_unset_aspect_ratio_does_not_warn(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    with patch('plugins.pipes.gemini_manifold._log_and_toast') as mock_toast:
+        conf = await _build_config(pipe, 'gemini-nano-banana-3', models_yaml_config)
+    mock_toast.assert_not_called()
+    assert conf.image_config is None
+
+
+@pytest.mark.asyncio
+async def test_text_model_keeps_max_output_tokens(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf = await _build_config(
+        pipe, 'gemini-4-neon', models_yaml_config, body={'max_tokens': 1000}, IMAGE_BACKGROUND='TRANSPARENT'
+    )
+    assert conf.max_output_tokens == 1000
+    assert conf.response_modalities == ['TEXT']
+    assert conf.image_config is None
+
+
+@pytest.mark.parametrize(
+    'is_image_model, resolution, expected',
+    [
+        (True, '8K', True),
+        (True, '4K', True),
+        (True, '2K', True),
+        (True, '1K', False),
+        (True, None, False),
+        # IMAGE_RESOLUTION is global: it must not disable streaming for text models.
+        (False, '4K', False),
+    ],
+)
+def test_needs_non_streaming_call(is_image_model, resolution, expected):
+    assert Pipe._needs_non_streaming_call(is_image_model, resolution) is expected
+
+
+def test_image_tasks_always_use_non_streaming_call():
+    assert Pipe._needs_non_streaming_call(True, None, 'UPSCALE') is True
+    assert Pipe._needs_non_streaming_call(True, '1K', 'SVG_LAYERING') is True
+
+
+async def _build_task_config(
+    pipe: Pipe, model_id: str, config: dict, image_task: str | None, features: dict | None = None, **option_overrides
+):
+    """Like `_build_config`, with an image task and UI feature toggles. Returns the config and the toast mock."""
+    options = PipeResolvedOptions(**{**pipe.valves.model_dump(), **option_overrides})
+    metadata = {'canonical_model_id': model_id, 'features': features or {}}
+    with (
+        patch.object(pipe, '_get_toggleable_feature_status', AsyncMock(return_value=(False, False))),
+        patch('plugins.pipes.gemini_manifold._log_and_toast') as mock_toast,
+    ):
+        conf = await pipe._build_gen_content_config({}, metadata, options, config, MagicMock(), image_task)  # type: ignore[arg-type]
+    return conf, mock_toast
+
+
+def test_image_model_thinking_levels_in_yaml(models_yaml_config):
+    assert models_yaml_config['gemini-nano-banana-3']['thinking_levels'] == ['MINIMAL', 'MEDIUM', 'HIGH']
+    assert models_yaml_config['gemini-nano-banana-2.1']['thinking_levels'] == ['MINIMAL', 'MEDIUM', 'HIGH']
+    assert models_yaml_config['gemini-3.1-flash-image']['thinking_levels'] == ['MINIMAL', 'HIGH']
+    assert models_yaml_config['gemini-3.1-flash-lite-image']['thinking_levels'] == ['MINIMAL', 'HIGH']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_id, level, expected',
+    [
+        ('gemini-nano-banana-3', 'HIGH', 'HIGH'),
+        ('gemini-nano-banana-3', 'LOW', None),
+        ('gemini-nano-banana-3', 'XHIGH', None),
+        ('gemini-3.1-flash-image', 'MEDIUM', None),
+        # Models without `thinking_levels` get any level.
+        ('gemini-4-neon', 'LOW', 'LOW'),
+    ],
+)
+async def test_unsupported_thinking_level_is_dropped(
+    pipe_instance_fixture, models_yaml_config, model_id, level, expected
+):
+    pipe, _ = pipe_instance_fixture
+    conf, mock_toast = await _build_task_config(pipe, model_id, models_yaml_config, None, THINKING_CONFIG_RULES=level)
+    assert conf.thinking_config is not None
+    assert conf.thinking_config.thinking_level == expected
+    assert mock_toast.called is (expected is None)
+
+
+@pytest.mark.parametrize('value', ['upscale', ' Upscale ', 'UPSCALE'])
+def test_image_task_option_is_case_insensitive(value):
+    assert Pipe.Valves(IMAGE_TASK=value).IMAGE_TASK == 'UPSCALE'
+
+
+def test_resolve_image_task(models_yaml_config):
+    nb3 = models_yaml_config['gemini-nano-banana-3']['image_generation']
+    nb21 = models_yaml_config['gemini-nano-banana-2.1']['image_generation']
+    emitter = MagicMock()
+    with patch('plugins.pipes.gemini_manifold._log_and_toast') as mock_toast:
+        assert Pipe._resolve_image_task('gemini-nano-banana-3', nb3, 'UPSCALE', emitter) == 'UPSCALE'
+        assert Pipe._resolve_image_task('gemini-nano-banana-3', nb3, None, emitter) is None
+        # Text models ignore the option quietly; image models without the task say so.
+        assert Pipe._resolve_image_task('gemini-4-neon', {}, 'UPSCALE', emitter) is None
+        mock_toast.assert_not_called()
+        assert Pipe._resolve_image_task('gemini-nano-banana-2.1', nb21, 'SVG_LAYERING', emitter) is None
+        mock_toast.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_upscale_config(pipe_instance_fixture, models_yaml_config):
+    """Upscaling sends only the task and size: no aspect ratio, background, thinking or tools."""
+    pipe, _ = pipe_instance_fixture
+    conf, mock_toast = await _build_task_config(
+        pipe,
+        'gemini-nano-banana-3',
+        models_yaml_config,
+        'UPSCALE',
+        features={'google_search_tool': True},
+        IMAGE_RESOLUTION='4K',
+        IMAGE_ASPECT_RATIO='16:9',
+        IMAGE_BACKGROUND='TRANSPARENT',
+        THINKING_CONFIG_RULES='HIGH',
+    )
+    assert conf.image_config == gemini_types.ImageConfig(task='UPSCALE', image_size='4K')
+    assert conf.response_modalities == ['IMAGE']
+    assert conf.thinking_config is None
+    assert not conf.tools
+    mock_toast.assert_called_once()  # Search was requested but is turned off.
+
+
+@pytest.mark.asyncio
+async def test_upscale_config_ignores_unsupported_resolution(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf, _ = await _build_task_config(
+        pipe, 'gemini-nano-banana-3', models_yaml_config, 'UPSCALE', IMAGE_RESOLUTION='1K'
+    )
+    assert conf.image_config == gemini_types.ImageConfig(task='UPSCALE')
+
+
+@pytest.mark.asyncio
+async def test_svg_layering_config(pipe_instance_fixture, models_yaml_config):
+    pipe, _ = pipe_instance_fixture
+    conf, _ = await _build_task_config(
+        pipe,
+        'gemini-nano-banana-3',
+        models_yaml_config,
+        'SVG_LAYERING',
+        features={'google_search_tool': True},
+        IMAGE_RESOLUTION='2K',
+        IMAGE_ASPECT_RATIO='3:4',
+    )
+    assert conf.image_config is not None
+    assert conf.image_config.task == gemini_types.ImageTask.SVG_LAYERING
+    assert (conf.image_config.image_size, conf.image_config.aspect_ratio) == ('2K', '3:4')
+    assert conf.response_modalities == ['TEXT', 'IMAGE']
+    assert not conf.tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_id, image_search_option, expect_image_search',
+    [
+        ('gemini-nano-banana-3', True, True),
+        ('gemini-3.1-flash-image', True, True),
+        ('gemini-nano-banana-3', False, False),
+        # Models that do not declare `image_generation.image_search` keep plain web search.
+        ('gemini-3-pro-image', True, False),
+        ('gemini-4-neon', True, False),
+    ],
+)
+async def test_image_search_grounding_tool(
+    pipe_instance_fixture, models_yaml_config, model_id, image_search_option, expect_image_search
+):
+    pipe, _ = pipe_instance_fixture
+    conf, _ = await _build_task_config(
+        pipe,
+        model_id,
+        models_yaml_config,
+        None,
+        features={'google_search_tool': True},
+        IMAGE_SEARCH_GROUNDING=image_search_option,
+    )
+    assert conf.tools is not None
+    search = conf.tools[0].google_search
+    assert search is not None
+    if expect_image_search:
+        assert search.search_types == gemini_types.SearchTypes(
+            web_search=gemini_types.WebSearch(), image_search=gemini_types.ImageSearch()
+        )
+    else:
+        assert search.search_types is None
+
+
+def _png_part(data: bytes = b'png', **kwargs) -> gemini_types.Part:
+    return gemini_types.Part(inline_data=gemini_types.Blob(data=data, mime_type='image/png'), **kwargs)
+
+
+def test_upscale_sends_only_the_attached_images():
+    attached = _png_part(b'attached')
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='make a cat')]),
+        gemini_types.Content(role='model', parts=[_png_part(b'old', thought_signature=b'sig')]),
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='upscale this'), attached]),
+    ]
+    sent, status = contents_for_image_task('UPSCALE', contents)
+    assert sent == [gemini_types.Content(role='user', parts=[attached])]
+    assert status == 'Upscaling 1 image attached'
+
+
+def test_upscale_uses_the_images_of_the_latest_reply():
+    """Without attachments, the final (non-thought) images of the latest reply with images are upscaled."""
+    svg = gemini_types.Part(inline_data=gemini_types.Blob(data=b'<svg/>', mime_type='image/svg+xml'))
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='two layers')]),
+        gemini_types.Content(
+            role='model',
+            parts=[
+                _png_part(b'thought', thought=True),
+                gemini_types.Part(text='Here you go', thought_signature=b'sig-text'),
+                _png_part(b'layer0', thought_signature=b'sig0'),
+                _png_part(b'layer1', thought_signature=b'sig1'),
+                svg,
+            ],
+        ),
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='nice')]),
+        gemini_types.Content(role='model', parts=[gemini_types.Part(text='Thanks!')]),
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='upscale')]),
+    ]
+    sent, status = contents_for_image_task('UPSCALE', contents)
+    # The images are sent as plain user parts, without the reply's thought signatures.
+    assert sent == [gemini_types.Content(role='user', parts=[_png_part(b'layer0'), _png_part(b'layer1')])]
+    assert status == 'Upscaling 2 images from an earlier reply'
+
+
+def test_upscale_without_images_raises():
+    contents = [gemini_types.Content(role='user', parts=[gemini_types.Part(text='upscale')])]
+    with pytest.raises(ImageTaskError, match='needs an image'):
+        contents_for_image_task('UPSCALE', contents)
+
+
+def test_upscale_rejects_more_than_14_images():
+    contents = [gemini_types.Content(role='user', parts=[_png_part() for _ in range(15)])]
+    with pytest.raises(ImageTaskError, match='at most 14'):
+        contents_for_image_task('UPSCALE', contents)
+
+
+def test_svg_layering_sends_only_the_latest_message():
+    latest = gemini_types.Content(role='user', parts=[gemini_types.Part(text='a jazz poster')])
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part(text='hi')]),
+        gemini_types.Content(role='model', parts=[gemini_types.Part(text='hello')]),
+        latest,
+    ]
+    sent, _ = contents_for_image_task('SVG_LAYERING', contents)
+    assert sent == [latest]
+
+
+@pytest.mark.asyncio
+async def test_svg_output_is_offered_as_a_download(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    url = '/api/v1/files/abc/content'
+    with patch.object(pipe, '_upload_image', AsyncMock(return_value=url)):
+        svg_md, _ = await pipe._process_image_part(
+            gemini_types.Blob(data=b'<svg/>', mime_type='image/svg+xml'),
+            {},
+            MagicMock(),  # type: ignore[arg-type]
+        )
+        png_md, _ = await pipe._process_image_part(
+            gemini_types.Blob(data=b'png', mime_type='image/png'),
+            {},
+            MagicMock(),  # type: ignore[arg-type]
+        )
+    assert f'[Download the layered SVG]({url})' in svg_md
+    assert not svg_md.lstrip().startswith('!')
+    assert png_md == f'![Generated Image]({url})'
+
+
+# endregion Test image generation config (Nano Banana 3)
+
+
+# region Test masked editing (Nano Banana 3)
+def _encode(img: Image.Image, fmt: str = 'PNG', **save_kwargs) -> bytes:
+    buffer = io.BytesIO()
+    img.save(buffer, format=fmt, **save_kwargs)
+    return buffer.getvalue()
+
+
+def _photo(size: tuple[int, int]) -> Image.Image:
+    """A noisy RGB image: plenty of mid-gray pixels, so it never looks like a mask."""
+    return Image.effect_noise(size, 64).convert('RGB')
+
+
+def _mask(size: tuple[int, int], box: tuple[int, int, int, int] | None = (10, 10, 100, 100)) -> Image.Image:
+    img = Image.new('L', size, 0)
+    if box:
+        img.paste(255, box)
+    return img
+
+
+def _image(key: str, name: str | None, data: bytes, mime_type: str = 'image/png') -> ImageInput:
+    return ImageInput(key, name, f"'{name or key}'", data, mime_type)
+
+
+def _decode(data: bytes) -> Image.Image:
+    return Image.open(io.BytesIO(data))
+
+
+@pytest.mark.parametrize(
+    'name, expected',
+    [
+        ('mask.png', True),
+        ('photo_mask.png', True),
+        ('Mask-2.PNG', True),
+        ('inpaint masks.png', True),
+        ('photo.mask.png', True),
+        ('masked_photo.png', False),
+        ('damask.png', False),
+        ('photo.png', False),
+        (None, False),
+    ],
+)
+def test_is_mask_name(name, expected):
+    assert MaskedEditPreparer.is_mask_name(name) is expected
+
+
+def test_prepare_passes_base_through_and_binarizes_mask():
+    base_bytes = _encode(_photo((1000, 800)), 'JPEG')
+    # A soft-edged mask exported at half size: it is scaled up and made strictly binary.
+    soft_mask = _mask((500, 400), (50, 50, 200, 200)).resize((250, 200)).resize((500, 400), Image.Resampling.BILINEAR)
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'photo.jpg', base_bytes, 'image/jpeg'), _image('m', 'mask.png', _encode(soft_mask))
+    )
+    assert prepared.base_data == base_bytes  # Within limits and not rotated: sent untouched.
+    assert prepared.base_mime_type == 'image/jpeg'
+    assert prepared.size == prepared.original_size == (1000, 800)
+    mask = _decode(prepared.mask_data)
+    assert mask.format == 'PNG'
+    assert mask.size == (1000, 800)
+    assert set(mask.getdata()) == {0, 255}
+
+
+def test_prepare_treats_transparent_mask_pixels_as_kept():
+    """White strokes on a transparent layer: only the strokes are editable."""
+    rgba = Image.new('RGBA', (600, 600), (255, 255, 255, 0))
+    rgba.paste((255, 255, 255, 255), (0, 0, 60, 60))
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'photo.png', _encode(_photo((600, 600)))), _image('m', 'mask.png', _encode(rgba))
+    )
+    mask = _decode(prepared.mask_data)
+    assert mask.getpixel((5, 5)) == 255
+    assert mask.getpixel((300, 300)) == 0
+
+
+@pytest.mark.parametrize(
+    'base_size, expected_size',
+    [
+        ((3000, 3000), (2048, 2048)),  # Over the 2K pixel budget.
+        ((300, 200), (768, 512)),  # Under the 512px minimum side.
+    ],
+)
+def test_prepare_scales_base_and_mask_into_limits(base_size, expected_size):
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'photo.jpg', _encode(_photo(base_size), 'JPEG'), 'image/jpeg'),
+        _image('m', 'mask.png', _encode(_mask(base_size, (0, 0, 150, 150)))),
+    )
+    assert prepared.original_size == base_size
+    assert prepared.size == expected_size
+    assert _decode(prepared.base_data).size == expected_size
+    assert prepared.base_mime_type == 'image/jpeg'
+    assert _decode(prepared.mask_data).size == expected_size
+
+
+def test_prepare_applies_exif_orientation_to_base():
+    exif = Image.Exif()
+    exif[0x0112] = 6  # Rotated 90 degrees: stored 800x600, displayed 600x800.
+    base_bytes = _encode(_photo((800, 600)), 'JPEG', exif=exif)
+    prepared = MaskedEditPreparer.prepare(
+        _image('b', 'camera.jpg', base_bytes, 'image/jpeg'), _image('m', 'mask.png', _encode(_mask((600, 800))))
+    )
+    assert prepared.size == (600, 800)
+    base = _decode(prepared.base_data)
+    assert base.size == (600, 800)
+    assert base.getexif().get(0x0112) is None  # Re-encoded upright, so the server cannot rotate it again.
+
+
+@pytest.mark.parametrize(
+    'base_size, mask, error',
+    [
+        ((800, 600), _mask((800, 600), None), 'no white area'),
+        ((800, 600), _mask((600, 600)), 'same size'),
+        ((4500, 500), _mask((4500, 500)), '8:1'),
+    ],
+)
+def test_prepare_rejects_unusable_masks(base_size, mask, error):
+    with pytest.raises(MaskedEditError, match=error):
+        MaskedEditPreparer.prepare(
+            _image('b', 'photo.png', _encode(_photo(base_size))), _image('m', 'mask.png', _encode(mask))
+        )
+
+
+def test_find_plan_named_mask_with_one_other_image():
+    photo = _image('p', 'photo.png', _encode(_photo((800, 600))))
+    mask = _image('m', 'mask.png', _encode(_mask((800, 600))))
+    assert MaskedEditPreparer.find_plan([mask, photo]) == MaskedEditPlan(mask=mask, base=photo, explicit=True)
+
+
+def test_find_plan_named_mask_alone_has_no_base():
+    mask = _image('m', 'mask.png', _encode(_mask((800, 600))))
+    assert MaskedEditPreparer.find_plan([mask]) == MaskedEditPlan(mask=mask, base=None, explicit=True)
+
+
+def test_find_plan_named_mask_picks_base_with_matching_shape():
+    square = _image('s', 'square.png', _encode(_photo((700, 700))))
+    wide = _image('w', 'wide.png', _encode(_photo((1600, 1200))))
+    mask = _image('m', 'mask.png', _encode(_mask((800, 600))))
+    plan = MaskedEditPreparer.find_plan([square, mask, wide])
+    assert plan is not None and plan.base == wide
+
+
+def test_find_plan_named_mask_without_matching_base_raises():
+    images = [
+        _image('a', 'a.png', _encode(_photo((700, 700)))),
+        _image('b', 'b.png', _encode(_photo((700, 700)))),
+        _image('m', 'mask.png', _encode(_mask((800, 600)))),
+    ]
+    with pytest.raises(MaskedEditError, match='same shape'):
+        MaskedEditPreparer.find_plan(images)
+
+
+def test_find_plan_rejects_two_named_masks():
+    masks = [_image(key, f'{key}_mask.png', _encode(_mask((800, 600)))) for key in ('a', 'b')]
+    with pytest.raises(MaskedEditError, match='Only one mask'):
+        MaskedEditPreparer.find_plan(masks)
+
+
+def test_find_plan_recognizes_unnamed_mask_from_pixels():
+    photo = _image('p', None, _encode(_photo((800, 600))))
+    mask = _image('m', None, _encode(_mask((800, 600))))
+    assert MaskedEditPreparer.find_plan([photo, mask]) == MaskedEditPlan(mask=mask, base=photo, explicit=False)
+
+
+@pytest.mark.parametrize(
+    'images',
+    [
+        # Black and white, but a different size than the photo.
+        [_encode(_photo((800, 600))), _encode(_mask((400, 300)))],
+        # Two black-and-white images: ambiguous.
+        [_encode(_photo((800, 600))), _encode(_mask((800, 600))), _encode(_mask((800, 600), (0, 0, 5, 5)))],
+        # Only photos.
+        [_encode(_photo((800, 600))), _encode(_photo((800, 600)))],
+        # A single image.
+        [_encode(_mask((800, 600)))],
+    ],
+)
+def test_find_plan_ignores_unnamed_images_that_are_not_clearly_a_mask(images):
+    assert MaskedEditPreparer.find_plan([_image(str(n), None, data) for n, data in enumerate(images)]) is None
+
+
+def _masked_builder(pipe: Pipe, messages_body: list, chat_id: str = 'test_chat_id', masked_editing: bool = True):
+    event_emitter = MagicMock(spec=EventEmitter)
+    files_api_manager = AsyncMock()
+    files_api_manager.client.vertexai = False
+    mock_misc_module.pop_system_message.return_value = (None, messages_body)
+    builder = GeminiContentBuilder(
+        messages_body=messages_body,  # type: ignore
+        metadata_body={'chat_id': chat_id, 'features': {}},  # type: ignore
+        user_data={'id': 'test_user_id', 'email': 'test@example.com', 'name': 'Test User', 'role': 'user'},  # type: ignore
+        event_emitter=event_emitter,
+        options=pipe.valves,
+        files_api_manager=files_api_manager,
+        masked_editing=masked_editing,
+    )
+    return builder, event_emitter, files_api_manager
+
+
+def _chat_with_messages(*messages: dict) -> MagicMock:
+    """A DB chat whose history is `messages`, linked in order."""
+    history, parent = {}, None
+    for n, message in enumerate(messages):
+        history[f'msg-{n}'] = {'id': f'msg-{n}', 'parentId': parent, **message}
+        parent = f'msg-{n}'
+    chat = MagicMock()
+    chat.chat = {'history': {'currentId': parent, 'messages': history}}
+    return chat
+
+
+def _image_file(file_id: str, name: str) -> dict:
+    return {'id': file_id, 'type': 'image', 'name': name, 'content_type': 'image/png'}
+
+
+@pytest.mark.asyncio
+async def test_builder_sends_named_mask_as_tagged_parts(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    file_data = {'photo-id': _encode(_photo((800, 600))), 'mask-id': _encode(_mask((800, 600)))}
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+    messages_body = [{'role': 'user', 'content': 'Replace the masked area with a window.'}]
+    mock_chats_module.Chats.get_chat_by_id_and_user_id.return_value = _chat_with_messages(
+        {'role': 'user', 'content': messages_body[0]['content'], 'files': files}
+    )
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, messages_body)
+
+    with patch.object(
+        GeminiContentBuilder,
+        '_get_file_data',
+        AsyncMock(side_effect=lambda file_id: (file_data[file_id], 'image/png')),
+    ):
+        contents = await builder.build_contents()
+
+    parts = contents[0].parts
+    assert [p.image_metadata.reference_type if p.image_metadata else None for p in parts] == [
+        gemini_types.ImageReferenceType.BASE_IMAGE,
+        gemini_types.ImageReferenceType.MASK,
+        None,
+    ]
+    assert parts[0].inline_data.data == file_data['photo-id']
+    assert parts[2].text == messages_body[0]['content']
+    # The images are not also sent as plain attachments.
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    event_emitter.emit_toast.assert_called_once()
+    assert event_emitter.emit_toast.call_args.args[1] == 'info'
+
+
+@pytest.mark.asyncio
+async def test_builder_stops_on_unusable_named_mask(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    file_data = {'photo-id': _encode(_photo((800, 600))), 'mask-id': _encode(_mask((800, 600), None))}
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+    messages_body = [{'role': 'user', 'content': 'Edit it.'}]
+    mock_chats_module.Chats.get_chat_by_id_and_user_id.return_value = _chat_with_messages(
+        {'role': 'user', 'content': 'Edit it.', 'files': files}
+    )
+    builder, _, _ = _masked_builder(pipe, messages_body)
+
+    with patch.object(
+        GeminiContentBuilder,
+        '_get_file_data',
+        AsyncMock(side_effect=lambda file_id: (file_data[file_id], 'image/png')),
+    ):
+        with pytest.raises(MaskedEditError, match='no white area'):
+            await builder.build_contents()
+
+
+@pytest.mark.asyncio
+async def test_builder_ignores_masks_for_models_without_masked_editing(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+    builder, _, _ = _masked_builder(pipe, [{'role': 'user', 'content': 'Edit it.'}], masked_editing=False)
+
+    with patch.object(GeminiContentBuilder, '_get_file_data', AsyncMock()) as get_file_data:
+        parts, consumed = await builder._prepare_masked_edit(0, files, None)  # type: ignore[arg-type]
+    assert (parts, consumed) == ([], set())
+    get_file_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_builder_leaves_masks_out_of_earlier_messages(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    messages_body = [
+        {'role': 'user', 'content': 'Edit it.'},
+        {'role': 'assistant', 'content': 'Done.'},
+        {'role': 'user', 'content': 'Now make it darker.'},
+    ]
+    builder, _, _ = _masked_builder(pipe, messages_body)
+    files = [_image_file('photo-id', 'photo.png'), _image_file('mask-id', 'mask.png')]
+
+    parts, consumed = await builder._prepare_masked_edit(0, files, None)  # type: ignore[arg-type]
+    assert parts == []
+    assert consumed == {'mask-id'}
+
+
+@pytest.mark.asyncio
+async def test_builder_recognizes_mask_in_temporary_chat(pipe_instance_fixture):
+    """Temporary chats have no DB files or names: the mask is recognized from its pixels."""
+    pipe, _ = pipe_instance_fixture
+
+    def data_uri(data: bytes) -> str:
+        return f'data:image/png;base64,{base64.b64encode(data).decode()}'
+
+    photo = _encode(_photo((800, 600)))
+    messages_body = [
+        {
+            'role': 'user',
+            'content': [
+                {'type': 'image_url', 'image_url': {'url': data_uri(photo)}},
+                {'type': 'image_url', 'image_url': {'url': data_uri(_encode(_mask((800, 600))))}},
+                {'type': 'text', 'text': 'Add a cat here.'},
+            ],
+        }
+    ]
+    builder, _, files_api_manager = _masked_builder(pipe, messages_body, chat_id='local:temp')
+
+    contents = await builder.build_contents()
+
+    parts = contents[0].parts
+    assert parts[0].image_metadata.reference_type == gemini_types.ImageReferenceType.BASE_IMAGE
+    assert parts[0].inline_data.data == photo
+    assert parts[1].image_metadata.reference_type == gemini_types.ImageReferenceType.MASK
+    assert [p.text for p in parts[2:]] == ['Add a cat here.']
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_builder_applies_lone_mask_to_latest_generated_image(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    builder, _, _ = _masked_builder(pipe, [{'role': 'user', 'content': 'Make the sky purple.'}])
+    generated = _encode(_photo((1024, 768)), 'JPEG')
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='A city at dusk.')]),
+        gemini_types.Content(
+            role='model',
+            parts=[
+                gemini_types.Part.from_text(text='Here it is.'),
+                gemini_types.Part.from_bytes(data=generated, mime_type='image/jpeg'),
+            ],
+        ),
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='Make the sky purple.')]),
+    ]
+    mask = _image('mask-id', 'mask.png', _encode(_mask((1024, 768))))
+
+    await builder._apply_lone_mask(contents, mask)
+
+    parts = contents[-1].parts
+    assert parts[0].image_metadata.reference_type == gemini_types.ImageReferenceType.BASE_IMAGE
+    assert parts[0].inline_data.data == generated
+    assert parts[1].image_metadata.reference_type == gemini_types.ImageReferenceType.MASK
+    assert parts[2].text == 'Make the sky purple.'
+
+
+@pytest.mark.asyncio
+async def test_builder_lone_mask_without_generated_image_raises(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    builder, _, _ = _masked_builder(pipe, [{'role': 'user', 'content': 'Edit.'}])
+    contents = [gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='Edit.')])]
+    with pytest.raises(MaskedEditError, match='no image to apply it to'):
+        await builder._apply_lone_mask(contents, _image('m', 'mask.png', _encode(_mask((800, 600)))))
+
+
+# endregion Test masked editing (Nano Banana 3)
+
+
 def teardown_module(module):
     """Cleans up sys.modules after tests in this file are done."""
     del sys.modules['open_webui.models.chats']
@@ -1034,3 +1783,134 @@ def teardown_module(module):
     del sys.modules['open_webui.models.functions']
     del sys.modules['open_webui.storage.provider']
     del sys.modules['open_webui.utils.misc']
+
+
+# region Test request size (Files API offload)
+
+
+def test_estimate_request_size_counts_inline_data_as_base64():
+    small = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_bytes(data=b'x' * 3, mime_type='image/png')])
+    ]
+    big = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_bytes(data=b'x' * 300, mime_type='image/png')])
+    ]
+    assert estimate_request_size(big) - estimate_request_size(small) == 400 - 4
+    assert estimate_request_size(small, 'system') - estimate_request_size(small) == len('system')
+
+
+def _sized_history() -> tuple[list[gemini_types.Content], dict[str, gemini_types.Part]]:
+    """A chat whose generated images are sent inline: one large, one small, plus a masked edit and an SVG."""
+    parts = {
+        'large': gemini_types.Part(
+            inline_data=gemini_types.Blob(data=b'L' * 900, mime_type='image/png'), thought_signature=b'sig-large'
+        ),
+        'small': gemini_types.Part(inline_data=gemini_types.Blob(data=b's' * 300, mime_type='image/png')),
+        'svg': gemini_types.Part(inline_data=gemini_types.Blob(data=b'<svg/>' * 60, mime_type='image/svg+xml')),
+        'base': gemini_types.Part(
+            inline_data=gemini_types.Blob(data=b'B' * 60, mime_type='image/png'),
+            image_metadata=gemini_types.ImageMetadata(reference_type=gemini_types.ImageReferenceType.BASE_IMAGE),
+        ),
+    }
+    contents = [
+        gemini_types.Content(role='user', parts=[gemini_types.Part.from_text(text='Draw it.')]),
+        gemini_types.Content(role='model', parts=[parts['small'], parts['svg'], parts['large']]),
+        gemini_types.Content(role='user', parts=[parts['base'], gemini_types.Part.from_text(text='Edit it.')]),
+    ]
+    return contents, parts
+
+
+@pytest.fixture
+def small_request_limit(monkeypatch) -> int:
+    """Scales the 100 MB limit down so that `_sized_history` fits once its large image (1200 bytes as base64) is
+    replaced by a Files API reference (about 60 bytes), but not before. Returns the target size."""
+    target = estimate_request_size(_sized_history()[0]) - 1200 + 100
+    monkeypatch.setattr('plugins.pipes.gemini_manifold.INLINE_REQUEST_TARGET_BYTES', target)
+    monkeypatch.setattr('plugins.pipes.gemini_manifold.INLINE_REQUEST_LIMIT_BYTES', target + 100)
+    return target
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_sends_largest_files_via_files_api(pipe_instance_fixture, small_request_limit):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    files_api_manager.get_or_upload_file.return_value = gemini_types.File(uri='files/large', mime_type='image/png')
+    contents, parts = _sized_history()
+    assert estimate_request_size(contents) > small_request_limit + 100
+
+    await builder.fit_request_size(contents)
+
+    files_api_manager.get_or_upload_file.assert_awaited_once()
+    assert files_api_manager.get_or_upload_file.await_args.kwargs['file_bytes'] == b'L' * 900
+    large = parts['large']
+    assert large.inline_data is None
+    assert large.file_data == gemini_types.FileData(file_uri='files/large', mime_type='image/png')
+    # Only the way the file is sent changes: the part keeps its thought signature and its place.
+    assert large.thought_signature == b'sig-large'
+    assert contents[1].parts[2] is large
+    for name in ('small', 'svg', 'base'):
+        assert parts[name].inline_data is not None
+    assert estimate_request_size(contents) <= small_request_limit
+    assert any('Files API' in c.args[0] for c in event_emitter.emit_status.call_args_list)
+    event_emitter.emit_toast.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_leaves_small_requests_alone(pipe_instance_fixture):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    contents, parts = _sized_history()
+    await builder.fit_request_size(contents)
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    assert parts['large'].inline_data is not None
+    event_emitter.emit_toast.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_skips_vertex_ai(pipe_instance_fixture, small_request_limit):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    builder.vertexai = True
+    contents, _ = _sized_history()
+    await builder.fit_request_size(contents)
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    event_emitter.emit_toast.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('chat_id', 'use_files_api', 'reason'),
+    [('test_chat_id', False, 'USE_FILES_API is off'), ('local:temp', True, 'temporary chats')],
+)
+async def test_fit_request_size_warns_without_files_api(
+    pipe_instance_fixture, small_request_limit, chat_id, use_files_api, reason
+):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [], chat_id=chat_id)
+    builder.options = builder.options.model_copy(update={'USE_FILES_API': use_files_api})
+    contents, parts = _sized_history()
+
+    await builder.fit_request_size(contents)
+
+    files_api_manager.get_or_upload_file.assert_not_awaited()
+    assert parts['large'].inline_data is not None
+    event_emitter.emit_toast.assert_called_once()
+    msg, level = event_emitter.emit_toast.call_args.args
+    assert reason in msg and level == 'warning'
+
+
+@pytest.mark.asyncio
+async def test_fit_request_size_keeps_file_inline_when_upload_fails(pipe_instance_fixture, small_request_limit):
+    pipe, _ = pipe_instance_fixture
+    builder, event_emitter, files_api_manager = _masked_builder(pipe, [])
+    files_api_manager.get_or_upload_file.side_effect = FilesAPIError('upload failed')
+    contents, parts = _sized_history()
+
+    await builder.fit_request_size(contents)
+
+    assert parts['large'].inline_data is not None and parts['large'].file_data is None
+    event_emitter.emit_toast.assert_called_once()
+    assert event_emitter.emit_toast.call_args.args[1] == 'warning'
+
+
+# endregion Test request size (Files API offload)

@@ -10,6 +10,7 @@ A personal collection of [Open WebUI](https://github.com/open-webui/open-webui) 
 
 - `plugins/pipes/` — Pipe functions (custom "models" exposed in the OWUI chat UI). e.g. `gemini_manifold.py`, `venice_manifold.py`, `dynamic_plugin_log_manager.py`.
 - `plugins/filters/` — Filter functions that modify request/response data. Many are companions/toggles for the manifold pipes.
+- `plugins/actions/` — Action functions (buttons under chat messages). e.g. `gemini_mask_painter.py`, the in-browser mask painter for the Gemini manifold's masked edits.
 - `plugins/archived/` — Dead code, kept for reference only. Don't develop here.
 - `utils/` — Shared code (e.g. `manifold_types.py` for typing only, `gemini_yaml_wizard.py`).
 - `examples/` — Example plugins and small scripts demonstrating OWUI plugin APIs. Good starting points for learning how a feature works.

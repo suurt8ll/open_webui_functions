@@ -1,7 +1,7 @@
 # Development environment requirements only. This repo's tooling (tests, dev scripts)
 # installs from this file; the plugin code itself declares its runtime dependencies in
-# the OWUI frontmatter of each .py file (e.g. `requirements: google-genai==3.3.0`).
-google-genai==3.3.0
+# the OWUI frontmatter of each .py file (e.g. `requirements: google-genai==3.8.0`).
+google-genai==3.8.0
 fastapi
 loguru
 pytest
@@ -15,4 +15,5 @@ xxhash
 google-cloud-storage
 google-api-core
 pyyaml
+pillow
 watchfiles

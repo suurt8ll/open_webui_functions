@@ -6,6 +6,57 @@
 
 
 
+gemini-nano-banana-3:
+  description: "Latest high-efficiency image generation and editing model (Nano Banana 3). Adds native alpha transparency, layer decomposition, object segmentation, promptable dense visual perception (depth, surface normals, instance masks), direct upsampling, layered SVG output and hard mask-based editing. Supports Google Search grounding and 1K/2K/4K/8K output."
+  # knowledge_cutoff: not published by Google.
+  latest_update: "2026-12"
+  supported_data_types:
+    inputs: [Text, Image, Video]
+    outputs: [Text, Image]
+  tokens:
+    input: 131072
+    output: 65536
+  capabilities:
+    audio_generation: false
+    batch_api: true
+    caching: false
+    code_execution: false
+    file_search: false
+    function_calling: false
+    grounding_google_maps: false
+    image_generation: true
+    live_api: false
+    search_grounding: true
+    structured_outputs: false
+    thinking: true
+    url_context: false
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "MEDIUM", "HIGH"]
+  image_generation:
+    # 8K requires the v1beta API version (the pipe always uses v1beta for the Developer API).
+    resolutions: ["1K", "2K", "4K", "8K"]
+    aspect_ratios: ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"]
+    # Supports ImageConfig.background (AUTO, TRANSPARENT, OPAQUE).
+    background: true
+    # Supports hard mask-based editing (Part.image_metadata BASE_IMAGE / MASK). The mask must be a PNG matching the
+    # base image's size; the base image must be between 512x512 and the 2K patch budget, at most 8:1.
+    masked_editing: true
+    # ImageConfig.task values the model supports (selected with the IMAGE_TASK option).
+    tasks: ["UPSCALE", "SVG_LAYERING"]
+    # Supports Google Search for images (GoogleSearch.search_types.image_search).
+    image_search: true
+  pricing:
+    # Not available on the Free tier.
+    input:
+      - up_to_tokens: null
+        price_per_million: 1.50
+    output:
+      - up_to_tokens: null
+        price_per_million: 7.50
+    image_output:
+      - up_to_tokens: null
+        price_per_million: 30.00
+
 gemini-4-neon:
   description: "Brings frontier-level intelligence with fast end-to-end task completion across complex software engineering, knowledge work, and science workflows, featuring a unified 1M-token context window and long decode up to 1M tokens."
   # knowledge_cutoff: not published by Google.
@@ -192,9 +243,13 @@ gemini-nano-banana-2.1:
     structured_outputs: false
     thinking: true
     url_context: false
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "MEDIUM", "HIGH"]
   image_generation:
     resolutions: ["1K", "2K", "4K"]
     aspect_ratios: ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"]
+    # Supports Google Search for images (GoogleSearch.search_types.image_search).
+    image_search: true
   pricing:
     input:
       - up_to_tokens: null
@@ -268,6 +323,8 @@ gemini-3.1-flash-lite-image:
     structured_outputs: false
     thinking: true
     url_context: false
+  # Thinking levels the model supports (default MINIMAL). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "HIGH"]
   image_generation:
     resolutions: ["1K"]
     aspect_ratios: ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"]
@@ -529,9 +586,13 @@ gemini-3.1-flash-image:
     structured_outputs: false
     thinking: true
     url_context: false
+  # Thinking levels the model supports (default MINIMAL). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "HIGH"]
   image_generation:
     resolutions: ["512PX", "1K", "2K", "4K"]
     aspect_ratios: ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"]
+    # Supports Google Search for images (GoogleSearch.search_types.image_search).
+    image_search: true
   pricing:
     input:
       - up_to_tokens: null

@@ -7,7 +7,7 @@ author_url: https://github.com/suurt8ll
 funding_url: https://github.com/suurt8ll/open_webui_functions
 license: MIT
 version: 2.1.0
-requirements: google-genai==3.3.0
+requirements: google-genai==3.8.0
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import fnmatch
 import importlib.metadata
 import io
 import json
+import math
 import mimetypes
 import re
 import sys
@@ -33,6 +34,7 @@ from typing import (
     Any,
     Final,
     Literal,
+    NamedTuple,
     cast,
     get_args,
     get_origin,
@@ -49,6 +51,7 @@ from aiocache.serializers import NullSerializer
 from fastapi import FastAPI, Request
 from fastapi.datastructures import State
 from loguru import logger
+from PIL import Image, ImageOps
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -617,6 +620,361 @@ class FilesAPIManager:
         raise FilesAPIError(f'File {file_name} did not become ACTIVE within {timeout} seconds.')
 
 
+# region Masked image editing
+
+
+class MaskedEditError(Exception):
+    """A masked edit the user asked for cannot be done. The message is meant for the user."""
+
+
+class ImageInput(NamedTuple):
+    """An image considered for a masked edit."""
+
+    key: str  # OWUI file id, or a synthetic key for images that have none.
+    name: str | None  # Original file name, used to recognize masks. None if unknown.
+    label: str  # How to refer to the image in messages to the user.
+    data: bytes
+    mime_type: str
+
+
+class MaskedEditPlan(NamedTuple):
+    mask: ImageInput
+    # None when only a mask was attached: the latest generated image is then edited.
+    base: ImageInput | None
+    # True if the user named the mask (by file name), False if it was recognized from its pixels.
+    explicit: bool
+
+
+class PreparedMaskedEdit(NamedTuple):
+    base_data: bytes
+    base_mime_type: str
+    mask_data: bytes  # Always a PNG.
+    original_size: tuple[int, int]  # EXIF-oriented size of the base image as attached.
+    size: tuple[int, int]  # Size of the base and mask that are sent.
+
+    def to_parts(self) -> list[types.Part]:
+        return [
+            types.Part(
+                inline_data=types.Blob(data=self.base_data, mime_type=self.base_mime_type),
+                image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.BASE_IMAGE),
+            ),
+            types.Part(
+                inline_data=types.Blob(data=self.mask_data, mime_type='image/png'),
+                image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.MASK),
+            ),
+        ]
+
+
+class MaskedEditPreparer:
+    """Finds and prepares hard mask-based edits (Nano Banana 3) from the images attached to a message.
+
+    The API takes one image tagged `BASE_IMAGE` and one binary PNG tagged `MASK` of the same EXIF-oriented size:
+    white mask pixels (> 127) may change, black pixels are kept. The base must be at least 512x512, fit the 2K
+    patch budget and be at most 8:1. Masks people draw rarely meet all of that (soft brush edges, transparency,
+    a different export size, JPEG), so they are normalized here instead of being rejected by the API.
+
+    Pure Pillow code without OWUI or network access, so it can be unit tested and run in a worker thread.
+    """
+
+    # Matches `mask.png`, `photo_mask.png` and `Mask-2.png`, but not `masked.png` or `damask.png`.
+    _MASK_NAME: Final = re.compile(r'(?<![a-z0-9])masks?(?![a-z0-9])')
+    MASK_THRESHOLD: Final = 127
+    MIN_SIDE: Final = 512
+    # The docs only say "the 2K patch budget"; 2048x2048 is the square 2K size.
+    MAX_PIXELS: Final = 2048 * 2048
+    MAX_ASPECT_RATIO: Final = 8.0
+    # A mask may be a different size than its base (it is scaled), but not a different shape.
+    ASPECT_TOLERANCE: Final = 0.01
+    # Recognizing a mask from its pixels: at most this share of pixels may be neither near-black nor near-white,
+    # which leaves room for anti-aliased brush edges.
+    MAX_GRAY_FRACTION: Final = 0.02
+    _ORIENTATION_TAG: Final = 0x0112
+    _TRANSPOSED_ORIENTATIONS: Final = frozenset({5, 6, 7, 8})  # EXIF orientations that swap width and height.
+    _PASSTHROUGH_MIME_TYPES: Final = frozenset({'image/png', 'image/jpeg', 'image/webp'})
+    _BINARY_LUT: Final = [0] * (MASK_THRESHOLD + 1) + [255] * (255 - MASK_THRESHOLD)
+
+    @classmethod
+    def is_mask_name(cls, name: str | None) -> bool:
+        return bool(name) and bool(cls._MASK_NAME.search(name.rsplit('.', 1)[0].lower()))
+
+    @classmethod
+    def find_plan(cls, images: list[ImageInput]) -> MaskedEditPlan | None:
+        """Picks the mask and the image it applies to, or returns None if `images` hold no mask.
+
+        An image named like a mask is always used as one, and problems with it raise MaskedEditError. Otherwise
+        an image only counts as a mask if it is black and white and exactly the size of another attached image.
+        """
+        named = [img for img in images if cls.is_mask_name(img.name)]
+        if len(named) > 1:
+            labels = ', '.join(img.label for img in named)
+            raise MaskedEditError(
+                f'Only one mask can be used per edit, but several attachments are named like one: {labels}.'
+            )
+        if named:
+            mask = named[0]
+            return MaskedEditPlan(mask=mask, base=cls._base_for_named_mask(mask, images), explicit=True)
+        return cls._plan_from_pixels(images)
+
+    @classmethod
+    def _base_for_named_mask(cls, mask: ImageInput, images: list[ImageInput]) -> ImageInput | None:
+        others = [img for img in images if img is not mask]
+        if len(others) <= 1:
+            # A single other image is the base even if its shape is off; `prepare` explains the mismatch.
+            return others[0] if others else None
+        mask_size = cls._oriented_size(mask)
+        for img in others:
+            try:
+                if cls._same_shape(cls._oriented_size(img), mask_size):
+                    return img
+            except MaskedEditError:
+                continue
+        raise MaskedEditError(
+            f'None of the attached images has the same shape as the mask {mask.label} '
+            f'({mask_size[0]}x{mask_size[1]}), so it is unclear which one to edit.'
+        )
+
+    @classmethod
+    def _plan_from_pixels(cls, images: list[ImageInput]) -> MaskedEditPlan | None:
+        if len(images) < 2:
+            return None
+        binary: list[tuple[ImageInput, tuple[int, int]]] = []
+        regular: list[tuple[ImageInput, tuple[int, int]]] = []
+        for img in images:
+            try:
+                pil, _ = cls._read(img, 'image')
+            except MaskedEditError:
+                continue
+            (binary if cls._looks_binary(pil) else regular).append((img, pil.size))
+        if len(binary) != 1:
+            return None
+        mask, mask_size = binary[0]
+        # Exact size, not just shape: masks drawn over a copy of the image keep its size, and requiring it makes
+        # mistaking an unrelated black-and-white image (e.g. a scanned page) for a mask unlikely.
+        base = next((img for img, size in regular if size == mask_size), None)
+        return MaskedEditPlan(mask=mask, base=base, explicit=False) if base else None
+
+    @classmethod
+    def prepare(cls, base: ImageInput, mask: ImageInput) -> PreparedMaskedEdit:
+        """Returns the base and a binary PNG mask of the same size, both within the API's input limits."""
+        base_pil, transposed = cls._read(base, 'image to edit')
+        mask_pil, _ = cls._read(mask, 'mask')
+        size = base_pil.size
+        width, height = size
+        if max(size) / min(size) > cls.MAX_ASPECT_RATIO:
+            raise MaskedEditError(
+                f'{base.label} is {width}x{height}, but masked edits support aspect ratios up to 8:1.'
+            )
+        if not cls._same_shape(mask_pil.size, size):
+            raise MaskedEditError(
+                f'The mask {mask.label} is {mask_pil.width}x{mask_pil.height}, but {base.label} is {width}x{height}. '
+                'Draw the mask over a copy of the image so that both have the same size.'
+            )
+
+        target = cls._target_size(size)
+        mask_pil = cls._to_binary_mask(mask_pil, target)
+        if mask_pil.getextrema()[1] == 0:
+            raise MaskedEditError(
+                f'The mask {mask.label} has no white area, so nothing would change. '
+                'Paint the area to change white and keep the rest black.'
+            )
+
+        if target != size:
+            base_pil = base_pil.resize(target, Image.Resampling.LANCZOS)
+        if transposed or target != size or base.mime_type not in cls._PASSTHROUGH_MIME_TYPES:
+            base_data, base_mime_type = cls._encode_base(base_pil, base.mime_type)
+        else:
+            base_data, base_mime_type = base.data, base.mime_type
+
+        mask_buffer = io.BytesIO()
+        mask_pil.save(mask_buffer, format='PNG')
+        return PreparedMaskedEdit(base_data, base_mime_type, mask_buffer.getvalue(), size, target)
+
+    @classmethod
+    def _read(cls, img: ImageInput, role: str) -> tuple[Image.Image, bool]:
+        """Decodes `img` with EXIF orientation applied. Returns the image and whether it was rotated or flipped."""
+        try:
+            with Image.open(io.BytesIO(img.data)) as pil:
+                pil.load()
+                orientation = pil.getexif().get(cls._ORIENTATION_TAG, 1)
+                return ImageOps.exif_transpose(pil), orientation not in (1, None)
+        except Exception as e:
+            raise MaskedEditError(f'Could not read the {role} {img.label}: {e}') from e
+
+    @classmethod
+    def _oriented_size(cls, img: ImageInput) -> tuple[int, int]:
+        """Reads the EXIF-oriented size from the image header without decoding the pixels."""
+        try:
+            with Image.open(io.BytesIO(img.data)) as pil:
+                width, height = pil.size
+                orientation = pil.getexif().get(cls._ORIENTATION_TAG, 1)
+        except Exception as e:
+            raise MaskedEditError(f'Could not read {img.label}: {e}') from e
+        return (height, width) if orientation in cls._TRANSPOSED_ORIENTATIONS else (width, height)
+
+    @classmethod
+    def _same_shape(cls, a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return abs((a[0] * b[1]) / (a[1] * b[0]) - 1) <= cls.ASPECT_TOLERANCE
+
+    @classmethod
+    def _target_size(cls, size: tuple[int, int]) -> tuple[int, int]:
+        """Scales `size`, keeping its shape, into the 512px minimum side and the 2K pixel budget."""
+        width, height = size
+        if width * height > cls.MAX_PIXELS:
+            scale = math.sqrt(cls.MAX_PIXELS / (width * height))
+            return max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
+        if min(size) < cls.MIN_SIDE:
+            scale = cls.MIN_SIDE / min(size)
+            return math.ceil(width * scale), math.ceil(height * scale)
+        return size
+
+    @staticmethod
+    def _to_gray(pil: Image.Image) -> Image.Image:
+        """Converts to grayscale; transparent pixels count as black, i.e. kept."""
+        if pil.mode in ('RGBA', 'LA', 'PA') or (pil.mode == 'P' and 'transparency' in pil.info):
+            rgba = pil.convert('RGBA')
+            pil = Image.alpha_composite(Image.new('RGBA', rgba.size, (0, 0, 0, 255)), rgba)
+        return pil.convert('L')
+
+    @classmethod
+    def _to_binary_mask(cls, pil: Image.Image, size: tuple[int, int]) -> Image.Image:
+        gray = cls._to_gray(pil)
+        if gray.size != size:
+            gray = gray.resize(size, Image.Resampling.BILINEAR)
+        return gray.point(cls._BINARY_LUT)
+
+    @classmethod
+    def _looks_binary(cls, pil: Image.Image) -> bool:
+        histogram = cls._to_gray(pil).histogram()
+        total = pil.width * pil.height
+        black, white = sum(histogram[:16]), sum(histogram[240:])
+        return black > 0 and white > 0 and total - black - white <= total * cls.MAX_GRAY_FRACTION
+
+    @staticmethod
+    def _encode_base(pil: Image.Image, mime_type: str) -> tuple[bytes, str]:
+        """Re-encodes a rotated or resized base: photos stay JPEG, everything else becomes a lossless PNG."""
+        buffer = io.BytesIO()
+        if mime_type == 'image/jpeg':
+            pil = pil if pil.mode in ('RGB', 'L') else pil.convert('RGB')
+            pil.save(buffer, format='JPEG', quality=95)
+            return buffer.getvalue(), 'image/jpeg'
+        if pil.mode not in ('1', 'L', 'LA', 'I', 'I;16', 'P', 'RGB', 'RGBA'):
+            pil = pil.convert('RGBA' if 'A' in pil.getbands() else 'RGB')
+        pil.save(buffer, format='PNG')
+        return buffer.getvalue(), 'image/png'
+
+
+# endregion Masked image editing
+
+
+# region Image tasks
+
+
+class ImageTaskError(Exception):
+    """A request for an image task (IMAGE_TASK) that cannot be sent. The message is shown to the user."""
+
+
+# Direct upsampling takes 1 to 14 images and nothing else.
+MAX_UPSCALE_IMAGES: Final = 14
+
+
+def _is_raster_image_part(part: types.Part) -> bool:
+    """Whether a part holds an image the model can take as input (SVG is an output format only)."""
+    mime_type = (part.inline_data.mime_type if part.inline_data else None) or (
+        part.file_data.mime_type if part.file_data else None
+    )
+    return bool(mime_type and mime_type.startswith('image/') and 'svg' not in mime_type)
+
+
+def _latest_model_images(contents: list[types.Content]) -> list[types.Part]:
+    """Returns the generated (non-thought) images of the latest model turn that has any, as plain new parts."""
+    for content in reversed(contents):
+        if content.role != 'model':
+            continue
+        images = [
+            types.Part(inline_data=part.inline_data, file_data=part.file_data)
+            for part in content.parts or []
+            if not part.thought and _is_raster_image_part(part)
+        ]
+        if images:
+            return images
+    return []
+
+
+def contents_for_image_task(image_task: str, contents: list[types.Content]) -> tuple[list[types.Content], str]:
+    """Reshapes the conversation for an image task. Returns the contents to send and a status message.
+
+    - `SVG_LAYERING` is single-turn only, so only the latest user message is sent.
+    - `UPSCALE` takes image-only input (text is a 400). It upscales the images attached to the latest message, or
+      else the images of the latest reply that has any; they are sent as a single image-only user turn.
+    """
+    if not contents or contents[-1].role != 'user':
+        raise ImageTaskError('There is no user message to send.')
+    latest = contents[-1]
+
+    if image_task == 'SVG_LAYERING':
+        if len(contents) > 1:
+            log.info(f'Layered SVG generation is single-turn; not sending the {len(contents) - 1} earlier turns.')
+        return [latest], 'Generating a layered SVG from your latest message only'
+
+    images = [part for part in latest.parts or [] if _is_raster_image_part(part)]
+    source = 'attached'
+    if not images:
+        images = _latest_model_images(contents[:-1])
+        source = 'from an earlier reply'
+    if not images:
+        raise ImageTaskError(
+            'Upscaling needs an image: attach one to your message, or send it after a reply with a generated image.'
+        )
+    if len(images) > MAX_UPSCALE_IMAGES:
+        raise ImageTaskError(f'Upscaling takes at most {MAX_UPSCALE_IMAGES} images, but {len(images)} were found.')
+    if any(part.text for part in latest.parts or []):
+        log.info('Upscaling takes images only; the text of the message is not sent.')
+    count = f'{len(images)} image' + ('s' if len(images) > 1 else '')
+    return [types.Content(role='user', parts=images)], f'Upscaling {count} {source}'
+
+
+# endregion Image tasks
+
+# region Request size
+
+# The Developer API takes at most 100 MB per request with inline data; larger requests must send files through the
+# Files API (https://ai.google.dev/gemini-api/docs/file-input-methods). Inline bytes are sent base64-encoded, so they
+# are counted that way. The target leaves room for the request config and JSON formatting.
+INLINE_REQUEST_LIMIT_BYTES: Final = 100 * 1000 * 1000
+INLINE_REQUEST_TARGET_BYTES: Final = 95 * 1000 * 1000
+
+
+def _base64_len(n: int) -> int:
+    return 4 * ((n + 2) // 3)
+
+
+def estimate_request_size(contents: list[types.Content], system_prompt: str | None = None) -> int:
+    """Estimates the size in bytes of a request carrying `contents`, with inline data counted as base64."""
+    size = len((system_prompt or '').encode())
+    for content in contents:
+        for part in content.parts or []:
+            if part.inline_data and part.inline_data.data:
+                size += _base64_len(len(part.inline_data.data))
+            size += len(part.model_dump_json(exclude={'inline_data'}, exclude_none=True))
+    return size
+
+
+def _offloadable_size(part: types.Part) -> int:
+    """The size of the inline file in `part` if it can move to the Files API, else 0. Masked edit parts are left
+    exactly as they were prepared, and SVG is left alone because it is not a documented input type."""
+    blob = part.inline_data
+    if not (blob and blob.data and blob.mime_type) or blob.mime_type == 'image/svg+xml' or part.image_metadata:
+        return 0
+    return len(blob.data)
+
+
+def _format_mb(size: int) -> str:
+    return f'{size / 1_000_000:.0f} MB'
+
+
+# endregion Request size
+
+
 class GeminiContentBuilder:
     """Builds a list of `google.genai.types.Content` objects from the OWUI's body payload."""
 
@@ -628,11 +986,16 @@ class GeminiContentBuilder:
         event_emitter: EventEmitter,
         options: ResolvedOptions,
         files_api_manager: FilesAPIManager,
+        masked_editing: bool = False,
     ):
         self.messages_body = messages_body
         self.upload_documents = (metadata_body.get('features', {}) or {}).get('upload_documents', False)
         # Identify if this is a background task (title/tags/etc) to optimize context.
         self.is_task = bool(metadata_body.get('task'))
+        # Whether the model supports hard mask-based edits (see `MaskedEditPreparer`). Task models never edit.
+        self.masked_editing = masked_editing and not self.is_task
+        # A mask attached without the image it applies to; it is applied to the latest generated image.
+        self._lone_mask: ImageInput | None = None
         self.event_emitter = event_emitter
         self.options = options
         self.files_api_manager = files_api_manager
@@ -683,12 +1046,89 @@ class GeminiContentBuilder:
         for i, res in enumerate(results):
             if isinstance(res, types.Content):
                 contents.append(res)
+            elif isinstance(res, MaskedEditError):
+                # Stop instead of dropping the message: an unmasked edit is not what the user asked for.
+                raise res
             elif isinstance(res, Exception):
                 log.error(
                     f'An error occurred while processing message {i} concurrently.',
                     payload=res,
                 )
+
+        if self._lone_mask:
+            await self._apply_lone_mask(contents, self._lone_mask)
         return contents
+
+    async def fit_request_size(self, contents: list[types.Content]) -> None:
+        """
+        Sends the largest inline files of `contents` through the Files API when the request would be too large to
+        send inline (Developer API only). Generated images in the chat history are always sent inline, so a few
+        high-resolution ones are enough to go over the limit.
+
+        The bytes are uploaded unchanged and each part keeps its thought signature: only the way the file is sent
+        changes. The API strictly validates signatures only on function calls.
+        """
+        size = estimate_request_size(contents, self.system_prompt)
+        if size <= INLINE_REQUEST_TARGET_BYTES or self.vertexai:
+            return
+
+        if not self.options.USE_FILES_API or self.is_temp_chat:
+            if size > INLINE_REQUEST_LIMIT_BYTES:
+                reason = 'USE_FILES_API is off' if not self.options.USE_FILES_API else 'temporary chats do not use it'
+                _log_and_toast(
+                    self.event_emitter,
+                    f'This request is about {_format_mb(size)}, over the 100 MB the Gemini API accepts without the '
+                    f'Files API, and {reason}. The request will probably fail; start a new chat to drop the '
+                    'earlier images.',
+                    'warning',
+                )
+            return
+
+        # Largest first, so that as few files as possible are uploaded.
+        candidates = [
+            (n, part) for content in contents for part in content.parts or [] if (n := _offloadable_size(part))
+        ]
+        chosen: list[types.Part] = []
+        remaining = size
+        for n, part in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
+            if remaining <= INLINE_REQUEST_TARGET_BYTES:
+                break
+            chosen.append(part)
+            remaining -= _base64_len(n)
+
+        status_manager = UploadStatusManager(self.event_emitter)
+        manager_task = asyncio.create_task(status_manager.run())
+        results = await asyncio.gather(
+            *(self._send_part_via_files_api(part, status_manager.queue) for part in chosen), return_exceptions=True
+        )
+        await status_manager.queue.put(('FINALIZE',))
+        await manager_task
+
+        moved = sum(1 for result in results if not isinstance(result, BaseException))
+        new_size = estimate_request_size(contents, self.system_prompt)
+        log.info(f'Request was {_format_mb(size)}; sent {moved} of {len(chosen)} file(s) via the Files API.')
+        if moved:
+            self.event_emitter.emit_status(
+                f'Sent {moved} large file(s) from this chat through the Files API to keep the request under 100 MB.'
+            )
+        if new_size > INLINE_REQUEST_LIMIT_BYTES:
+            _log_and_toast(
+                self.event_emitter,
+                f'This request is still about {_format_mb(new_size)} after moving files to the Files API, over the '
+                '100 MB limit. It will probably fail; start a new chat to drop the earlier images.',
+                'warning',
+            )
+
+    async def _send_part_via_files_api(self, part: types.Part, status_queue: asyncio.Queue) -> None:
+        """Replaces the inline bytes of `part` with a Files API reference to the same bytes. Other fields, such as the
+        thought signature, are kept."""
+        blob = part.inline_data
+        assert blob and blob.data and blob.mime_type
+        gemini_file = await self.files_api_manager.get_or_upload_file(
+            file_bytes=blob.data, mime_type=blob.mime_type, status_queue=status_queue
+        )
+        part.file_data = types.FileData(file_uri=gemini_file.uri, mime_type=gemini_file.mime_type or blob.mime_type)
+        part.inline_data = None
 
     def _retrieve_previous_usage_data(self) -> tuple[int | None, float | None]:
         """
@@ -889,84 +1329,230 @@ class GeminiContentBuilder:
         message: UserMessage,
         status_queue: asyncio.Queue,
     ) -> list[types.Part]:
-        user_parts: list[types.Part] = []
-        db_files_processed = False
+        # Attachments are stored in the DB in normal chats. Temporary chats have no DB entry, so their images
+        # only exist in the payload content.
+        files: list[FileAttachmentTD] = (self.messages_db[i].get('files') or []) if self.messages_db else []
+        content_list = self._get_user_content_list(i, message)
 
-        # PATH 1: Database is available (Normal Chat).
-        if self.messages_db:
-            message_db = self.messages_db[i]
-            files: list[FileAttachmentTD] = message_db.get('files', [])
+        # A masked edit sends its base image and mask as tagged parts in place of the plain attachments.
+        user_parts, consumed_keys = await self._prepare_masked_edit(i, files, content_list)
+        user_parts += await self._parts_from_db_files(i, files, consumed_keys, status_queue)
+        if content_list is not None:
+            include_payload_images = not files
+            user_parts += await self._parts_from_user_content(
+                content_list, include_payload_images, consumed_keys, status_queue
+            )
+        return user_parts
 
-            if files:
-                db_files_processed = True
-                upload_tasks = []
-
-                for file in files:
-                    content_type = file.get('content_type', '')
-                    # MIME types for images always start with 'image/' (e.g., image/png, image/jpeg)
-                    is_image = content_type.startswith('image/')
-
-                    # Optimization: Task models (titles, tags, etc.) skip heavy documents
-                    # but keep images as they provide high context value for low token cost.
-                    should_include = is_image or (self.upload_documents and not self.is_task)
-
-                    if not should_include:
-                        log.debug(
-                            f"Skipping {content_type} '{file.get('id')}' "
-                            f'(is_task={self.is_task}, upload_documents={self.upload_documents})'
-                        )
-                        continue
-
-                    # We always use the internal API endpoint to fetch file content from the DB.
-                    # Even for images, the 'url' field in the attachment object is often
-                    # just the UUID, which isn't fetchable on its own.
-                    if file_id := file.get('id'):
-                        uri = f'/api/v1/files/{file_id}/content'
-                        upload_tasks.append(self._genai_part_from_uri(uri, status_queue))
-                    else:
-                        _log_and_toast(
-                            self.event_emitter,
-                            f'Encountered a malformed file object in message #{i + 1} '
-                            "without an ID; it will not be injected into the model's context.",
-                            'warning',
-                        )
-
-                if upload_tasks:
-                    log.info(f'Processing {len(upload_tasks)} file(s) from database.')
-                    results = await asyncio.gather(*upload_tasks)
-                    user_parts.extend(part for part in results if part)
-
-        # Now, process the content from the message payload.
+    def _get_user_content_list(self, i: int, message: UserMessage) -> list[Content] | None:
         user_content = message.get('content')
         if isinstance(user_content, str):
-            user_content_list: list[Content] = [{'type': 'text', 'text': user_content}]
-        elif isinstance(user_content, list):
-            user_content_list = user_content
-        else:
-            _log_and_toast(
-                self.event_emitter,
-                f'Message #{i + 1} has invalid content (not a string or list); skipping the malformed content.',
-                'warning',
-            )
-            return user_parts
+            return [{'type': 'text', 'text': user_content}]
+        if isinstance(user_content, list):
+            return user_content
+        _log_and_toast(
+            self.event_emitter,
+            f'Message #{i + 1} has invalid content (not a string or list); skipping the malformed content.',
+            'warning',
+        )
+        return None
 
-        for c in user_content_list:
+    async def _parts_from_db_files(
+        self,
+        i: int,
+        files: list[FileAttachmentTD],
+        consumed_keys: set[str],
+        status_queue: asyncio.Queue,
+    ) -> list[types.Part]:
+        upload_tasks = []
+        for file in files:
+            content_type = file.get('content_type', '')
+            # MIME types for images always start with 'image/' (e.g., image/png, image/jpeg)
+            is_image = content_type.startswith('image/')
+
+            # Optimization: Task models (titles, tags, etc.) skip heavy documents
+            # but keep images as they provide high context value for low token cost.
+            should_include = is_image or (self.upload_documents and not self.is_task)
+
+            if not should_include:
+                log.debug(
+                    f"Skipping {content_type} '{file.get('id')}' "
+                    f'(is_task={self.is_task}, upload_documents={self.upload_documents})'
+                )
+                continue
+            if file.get('id') in consumed_keys:
+                continue  # Already sent as part of a masked edit, or a mask left out of history.
+
+            # We always use the internal API endpoint to fetch file content from the DB.
+            # Even for images, the 'url' field in the attachment object is often
+            # just the UUID, which isn't fetchable on its own.
+            if file_id := file.get('id'):
+                uri = f'/api/v1/files/{file_id}/content'
+                upload_tasks.append(self._genai_part_from_uri(uri, status_queue))
+            else:
+                _log_and_toast(
+                    self.event_emitter,
+                    f'Encountered a malformed file object in message #{i + 1} '
+                    "without an ID; it will not be injected into the model's context.",
+                    'warning',
+                )
+
+        if not upload_tasks:
+            return []
+        log.info(f'Processing {len(upload_tasks)} file(s) from database.')
+        results = await asyncio.gather(*upload_tasks)
+        return [part for part in results if part]
+
+    async def _parts_from_user_content(
+        self,
+        content_list: list[Content],
+        include_images: bool,
+        consumed_keys: set[str],
+        status_queue: asyncio.Queue,
+    ) -> list[types.Part]:
+        parts: list[types.Part] = []
+        for idx, c in enumerate(content_list):
             c_type = c.get('type')
             if c_type == 'text':
                 c = cast('TextContent', c)
                 if c_text := c.get('text'):
-                    user_parts.extend(await self._genai_parts_from_text(c_text, status_queue))
+                    parts.extend(await self._genai_parts_from_text(c_text, status_queue))
 
-            # PATH 2: Temporary Chat Image Handling.
+            # Temporary Chat Image Handling (normal chats send the same images as DB files).
             # FIXME: this puts images to the end of the message, see if it matters where they are.
-            elif c_type == 'image_url' and not db_files_processed:
+            elif c_type == 'image_url' and include_images and self._payload_image_key(idx) not in consumed_keys:
                 log.info('Processing image from payload (temporary chat mode).')
                 c = cast('ImageContent', c)
                 if uri := c.get('image_url', {}).get('url'):
                     if part := await self._genai_part_from_uri(uri, status_queue):
-                        user_parts.append(part)
+                        parts.append(part)
+        return parts
 
-        return user_parts
+    # region Masked editing
+
+    @staticmethod
+    def _payload_image_key(index: int) -> str:
+        return f'payload-image-{index}'
+
+    @staticmethod
+    def _attachment_name(file: FileAttachmentTD) -> str | None:
+        return file.get('name') or (file.get('file') or {}).get('filename')
+
+    async def _prepare_masked_edit(
+        self, i: int, files: list[FileAttachmentTD], content_list: list[Content] | None
+    ) -> tuple[list[types.Part], set[str]]:
+        """Returns the tagged parts of a masked edit and the keys of the attachments they replace.
+
+        Only the latest message is edited. A mask in an earlier message only made sense for that edit; resent as
+        a plain image it would read as a reference picture, so it is left out.
+        """
+        if not self.masked_editing:
+            return [], set()
+        if i != len(self.messages_body) - 1:
+            return [], {
+                file['id']
+                for file in files
+                if file.get('id') and MaskedEditPreparer.is_mask_name(self._attachment_name(file))
+            }
+
+        images = await self._collect_images(files, content_list)
+        plan = await asyncio.to_thread(MaskedEditPreparer.find_plan, images) if images else None
+        if plan is None:
+            return [], set()
+        if plan.base is None:
+            self._lone_mask = plan.mask
+            return [], {plan.mask.key}
+        prepared = await self._prepare_masked_edit_plan(plan)
+        if prepared is None:
+            return [], set()
+        return prepared.to_parts(), {plan.base.key, plan.mask.key}
+
+    async def _collect_images(
+        self, files: list[FileAttachmentTD], content_list: list[Content] | None
+    ) -> list[ImageInput]:
+        """Loads the images of a message, or returns [] early if they cannot contain a masked edit."""
+        if files:
+            image_files = [f for f in files if f.get('id') and (f.get('content_type') or '').startswith('image/')]
+            named_mask = any(MaskedEditPreparer.is_mask_name(self._attachment_name(f)) for f in image_files)
+            if len(image_files) < 2 and not named_mask:
+                return []
+            results = await asyncio.gather(*(self._get_file_data(f['id']) for f in image_files))
+            images = []
+            for n, (file, (data, mime_type)) in enumerate(zip(image_files, results), start=1):
+                name = self._attachment_name(file)
+                if data and mime_type:
+                    label = f"'{name}'" if name else f'attached image {n}'
+                    images.append(ImageInput(file['id'], name, label, data, mime_type))
+            return images
+
+        # Temporary chats: images are data URIs in the payload and have no file names.
+        images = []
+        for idx, c in enumerate(content_list or []):
+            uri = cast('ImageContent', c).get('image_url', {}).get('url', '') if c.get('type') == 'image_url' else ''
+            if decoded := self._decode_image_data_uri(uri):
+                label = f'attached image {len(images) + 1}'
+                images.append(ImageInput(self._payload_image_key(idx), None, label, *decoded))
+        return images if len(images) >= 2 else []
+
+    async def _prepare_masked_edit_plan(self, plan: MaskedEditPlan) -> PreparedMaskedEdit | None:
+        """Prepares `plan`. A mask recognized only from its pixels that turns out unusable is sent as a plain image."""
+        assert plan.base is not None
+        try:
+            prepared = await asyncio.to_thread(MaskedEditPreparer.prepare, plan.base, plan.mask)
+        except MaskedEditError as e:
+            if plan.explicit:
+                raise
+            log.info(f'{plan.mask.label} looks like a mask but cannot be used as one, sending it as is: {e}')
+            return None
+
+        if plan.explicit:
+            msg = f'Masked edit: only the white area of the mask {plan.mask.label} can change in {plan.base.label}.'
+        else:
+            msg = (
+                f'{plan.mask.label} is black and white and the size of {plan.base.label}, so it is used as an edit '
+                'mask: only its white area can change.'
+            )
+        if prepared.size != prepared.original_size:
+            (w, h), (new_w, new_h) = prepared.original_size, prepared.size
+            msg += f" The image was resized from {w}x{h} to {new_w}x{new_h} to fit the model's input limits."
+        _log_and_toast(self.event_emitter, msg, 'info')
+        return prepared
+
+    async def _apply_lone_mask(self, contents: list[types.Content], mask: ImageInput) -> None:
+        """Applies a mask that was attached on its own to the latest generated image."""
+        base = self._latest_generated_image(contents)
+        if base is None:
+            raise MaskedEditError(
+                f'{mask.label} is named like an edit mask, but there is no image to apply it to. Attach the image '
+                'to edit together with the mask, or rename the file if it is not a mask.'
+            )
+        if not contents or contents[-1].role != 'user':
+            raise MaskedEditError(f'Could not add the mask {mask.label} to your message.')
+        prepared = await self._prepare_masked_edit_plan(MaskedEditPlan(mask=mask, base=base, explicit=True))
+        assert prepared is not None  # Explicit plans raise instead of returning None.
+        contents[-1].parts = prepared.to_parts() + list(contents[-1].parts or [])
+
+    @staticmethod
+    def _latest_generated_image(contents: list[types.Content]) -> ImageInput | None:
+        for content in reversed(contents):
+            if content.role != 'model':
+                continue
+            for part in reversed(content.parts or []):
+                blob = part.inline_data
+                if blob and blob.data and (blob.mime_type or '').startswith('image/') and not part.thought:
+                    return ImageInput(
+                        'latest-generated-image', None, 'the latest generated image', blob.data, blob.mime_type
+                    )
+        return None
+
+    @staticmethod
+    def _decode_image_data_uri(uri: str) -> tuple[bytes, str] | None:
+        """Returns the bytes and MIME type of a base64 `data:image/...` URI, or None for anything else."""
+        if not (match := re.match(r'data:(image/\w+);base64,(.+)', uri)):
+            return None
+        return base64.b64decode(match.group(2)), match.group(1)
+
+    # endregion Masked editing
 
     async def _rehydrate_assistant_parts(
         self,
@@ -995,7 +1581,8 @@ class GeminiContentBuilder:
                     raise ValueError(f"Could not retrieve content for file_id '{file_id}' from assistant history.")
 
                 # Force raw bytes (inline_data) to preserve exact history context for the model.
-                # This ensures we don't convert original inline images into Files API references.
+                # This ensures we don't convert original inline images into Files API references,
+                # unless the request gets too large to send inline (see `fit_request_size`).
                 rehydrated_part = await self._create_genai_part_from_file_data(
                     file_bytes, mime_type, file_id, status_queue, force_raw=True
                 )
@@ -1175,11 +1762,9 @@ class GeminiContentBuilder:
 
             # Step 1: Extract bytes and mime_type from the URI if applicable
             if uri.startswith('data:image'):
-                match = re.match(r'data:(image/\w+);base64,(.+)', uri)
-                if not match:
+                if not (decoded := self._decode_image_data_uri(uri)):
                     raise ValueError('Invalid data URI for image.')
-                mime_type, base64_data = match.group(1), match.group(2)
-                file_bytes = base64.b64decode(base64_data)
+                file_bytes, mime_type = decoded
             elif uri.startswith('/api/v1/files/'):
                 log.info(f'Processing local API file URI: {uri}')
                 file_id = uri.split('/')[4]
@@ -1627,7 +2212,30 @@ _VALVE_DESCRIPTIONS: Final[dict[str, str]] = {
     ),
     'IMAGE_RESOLUTION': (
         'Output resolution for generated images.\n\n'
-        "If set to `None`, Google's backend uses its default value (typically `1K`)."
+        "If set to `None`, Google's backend uses its default value (typically `1K`).\n\n"
+        '`8K` is only supported by Nano Banana 3. Resolutions above `1K` force a non-streaming request.'
+    ),
+    'IMAGE_BACKGROUND': (
+        'Background transparency for generated images, on models that support it (e.g. Nano Banana 3):\n'
+        '- `AUTO`: the model picks a transparent or opaque background from the prompt and input images.\n'
+        '- `TRANSPARENT`: always return a transparent RGBA PNG.\n'
+        '- `OPAQUE`: always return an opaque image.\n\n'
+        "If set to `None`, the field is not sent and Google's backend uses `AUTO`."
+        ' Ignored for models that do not declare `image_generation.background` in the model config.'
+    ),
+    'IMAGE_TASK': (
+        'Special image task, on models that support it (e.g. Nano Banana 3):\n'
+        '- `UPSCALE`: upscale the images attached to the latest message (or, if none are attached, the images'
+        ' generated in the previous reply) to `IMAGE_RESOLUTION` (`2K`, `4K` or `8K`; `2K` if unset)'
+        ' without changing their content. The message text is not sent.\n'
+        '- `SVG_LAYERING`: generate a layered, editable SVG plus a PNG preview. Only the latest message is sent.\n\n'
+        'Tools such as Google Search are turned off for these tasks. Meant to be set as a custom parameter'
+        ' on a workspace model (e.g. an "Upscaler" model built on Nano Banana 3).'
+    ),
+    'IMAGE_SEARCH_GROUNDING': (
+        'When Google Search grounding is on, also let image models that support it search for images'
+        ' (Nano Banana 3, Nano Banana 2.1, Gemini 3.1 Flash Image) and use them as visual context.\n\n'
+        'Each search query is billed. Image search cannot be used to search for people.'
     ),
     'IMAGE_ASPECT_RATIO': (
         'Aspect ratio for image generation.\n\n'
@@ -1677,7 +2285,10 @@ class _SharedValves(BaseModel):
     USE_FILES_API: bool = _admin_field('USE_FILES_API', True)
     PARSE_YOUTUBE_URLS: bool = _admin_field('PARSE_YOUTUBE_URLS', True)
     MAPS_GROUNDING_COORDINATES: str | None = _admin_field('MAPS_GROUNDING_COORDINATES')
-    IMAGE_RESOLUTION: Literal['512PX', '1K', '2K', '4K'] | None = _admin_field('IMAGE_RESOLUTION')
+    IMAGE_RESOLUTION: Literal['512PX', '1K', '2K', '4K', '8K'] | None = _admin_field('IMAGE_RESOLUTION')
+    IMAGE_BACKGROUND: Literal['AUTO', 'TRANSPARENT', 'OPAQUE'] | None = _admin_field('IMAGE_BACKGROUND')
+    IMAGE_TASK: Literal['UPSCALE', 'SVG_LAYERING'] | None = _admin_field('IMAGE_TASK')
+    IMAGE_SEARCH_GROUNDING: bool = _admin_field('IMAGE_SEARCH_GROUNDING', False)
     IMAGE_ASPECT_RATIO: (
         Literal[
             '1:1',
@@ -1771,6 +2382,12 @@ class _SharedValves(BaseModel):
         raise ValueError(
             f'Invalid type for THINKING_CONFIG_RULES: {type(v).__name__}. Expected int (>= -1), str, or None.'
         )
+
+    @field_validator('IMAGE_BACKGROUND', 'IMAGE_TASK', mode='before')
+    @classmethod
+    def normalize_image_enum(cls, v: Any) -> Any:
+        """Accepts `transparent`/`Transparent` etc. (chat params are typed by hand) by upper-casing strings."""
+        return v.strip().upper() if isinstance(v, str) else v
 
     @field_validator('MAPS_GROUNDING_COORDINATES', mode='after')
     @classmethod
@@ -2395,6 +3012,22 @@ class Pipe:
         return False
 
     @staticmethod
+    def _needs_non_streaming_call(
+        is_image_model: bool, image_resolution: str | None, image_task: str | None = None
+    ) -> bool:
+        """Whether a request must use the non-streaming SDK call because it asks for a high-resolution image.
+
+        Image tasks always do: upscaling outputs at least 2K, and layered SVG output is one large part.
+
+        google-genai<3.8 read streamed SSE lines with a 4 MiB line limit, so a high-resolution image
+        (one base64 line) raised aiohttp's "chunk too big" error. 3.8 splits lines itself without a limit,
+        but streaming gains nothing for images (they arrive in one chunk), so they keep the non-streaming call.
+        Only image models are affected: IMAGE_RESOLUTION is a global option and must not turn off
+        streaming for text models.
+        """
+        return bool(image_task) or (is_image_model and image_resolution in ('2K', '4K', '8K'))
+
+    @staticmethod
     def _parse_gemini_version(model_id: str) -> float:
         """Extracts the Gemini model version number from model ID.
 
@@ -2509,6 +3142,199 @@ class Pipe:
 
         return None, None
 
+    @staticmethod
+    def _get_image_generation_config(model_id: str, config: dict) -> dict[str, Any]:
+        """Returns the model's `image_generation` block from the model config, or an empty dict."""
+        image_cfg = (config.get(model_id) or {}).get('image_generation') or {}
+        return image_cfg if isinstance(image_cfg, dict) else {}
+
+    @staticmethod
+    def _check_thinking_level(
+        model_id: str, config: dict, level: str | None, event_emitter: EventEmitter
+    ) -> str | None:
+        """Drops a thinking level the model does not support, so the API uses the model's default level.
+
+        Models can list the levels they support in `thinking_levels` (e.g. Nano Banana 3 takes MINIMAL, MEDIUM and
+        HIGH); models without the list get any level.
+        """
+        allowed = (config.get(model_id) or {}).get('thinking_levels')
+        if level is None or not isinstance(allowed, list) or level in allowed:
+            return level
+        _log_and_toast(
+            event_emitter,
+            f"Thinking level '{level}' is not supported by '{model_id}' (supported: {', '.join(allowed)}). "
+            "Using the model's default level.",
+        )
+        return None
+
+    @staticmethod
+    def _resolve_image_task(
+        model_id: str, image_cfg: dict[str, Any], image_task: str | None, event_emitter: EventEmitter
+    ) -> str | None:
+        """Returns IMAGE_TASK if the model declares it in `image_generation.tasks`, else None."""
+        if not image_task:
+            return None
+        if not image_cfg:
+            log.debug(f"Model '{model_id}' is not an image model; ignoring IMAGE_TASK={image_task}.")
+            return None
+        tasks = image_cfg.get('tasks')
+        if not isinstance(tasks, list) or image_task not in tasks:
+            _log_and_toast(
+                event_emitter, f"Model '{model_id}' does not support IMAGE_TASK {image_task}; generating normally."
+            )
+            return None
+        return image_task
+
+    @staticmethod
+    def _build_upscale_image_config(options: ResolvedOptions, event_emitter: EventEmitter) -> types.ImageConfig:
+        """ImageConfig for direct upsampling: the task and the target size only.
+
+        Upsampling keeps each input's aspect ratio (sending one is a 400) and supports 2K, 4K and 8K, defaulting to 2K.
+        The background is left to the API default (AUTO), which decides from the input's alpha channel.
+        """
+        image_config_kwargs: dict[str, Any] = {'task': 'UPSCALE'}
+        resolution = options.IMAGE_RESOLUTION
+        if resolution in ('2K', '4K', '8K'):
+            image_config_kwargs['image_size'] = resolution
+        elif resolution:
+            _log_and_toast(
+                event_emitter,
+                f'Upscaling supports 2K, 4K and 8K; ignoring IMAGE_RESOLUTION {resolution} and upscaling to 2K.',
+                'info',
+            )
+        if options.IMAGE_ASPECT_RATIO:
+            log.info(
+                f"Upscaling keeps each image's aspect ratio; ignoring IMAGE_ASPECT_RATIO {options.IMAGE_ASPECT_RATIO}."
+            )
+        return types.ImageConfig(**image_config_kwargs)
+
+    @staticmethod
+    def _build_task_image_config(
+        model_id: str,
+        image_cfg: dict[str, Any],
+        options: ResolvedOptions,
+        event_emitter: EventEmitter,
+        image_task: str | None,
+    ) -> types.ImageConfig | None:
+        """Builds the ImageConfig for an image model, with `task` set when an IMAGE_TASK is requested."""
+        if image_task == 'UPSCALE':
+            return Pipe._build_upscale_image_config(options, event_emitter)
+        image_config = Pipe._build_image_config(model_id, image_cfg, options, event_emitter)
+        if image_task:
+            image_config = (image_config or types.ImageConfig()).model_copy(update={'task': image_task})
+        return image_config
+
+    @staticmethod
+    def _finish_image_task_config(
+        gen_content_conf: types.GenerateContentConfig, image_task: str, features: dict, event_emitter: EventEmitter
+    ) -> types.GenerateContentConfig:
+        """Final config changes for an image task: tools are not supported, and upscaling returns images only."""
+        if features.get('google_search_tool') or features.get('google_code_execution'):
+            _log_and_toast(event_emitter, f'Tools are not supported with IMAGE_TASK {image_task}; turned off.')
+        if image_task == 'UPSCALE':
+            gen_content_conf.response_modalities = ['IMAGE']
+        return gen_content_conf
+
+    @classmethod
+    def _build_google_search(
+        cls, model_id: str, config: dict, options: ResolvedOptions, is_vertex_ai: bool = False
+    ) -> types.GoogleSearch:
+        """Google Search tool, with image search added when IMAGE_SEARCH_GROUNDING is on and the model supports it.
+
+        Image search is only sent on the Gemini Developer API, the API it is documented for.
+        """
+        if not options.IMAGE_SEARCH_GROUNDING:
+            return types.GoogleSearch()
+        if is_vertex_ai:
+            log.info('IMAGE_SEARCH_GROUNDING is only used with the Gemini Developer API; using web search only.')
+            return types.GoogleSearch()
+        if cls._get_image_generation_config(model_id, config).get('image_search') is not True:
+            log.info(f"Model '{model_id}' does not declare `image_generation.image_search`; using web search only.")
+            return types.GoogleSearch()
+        log.info('Google Search grounding uses web search and image search.')
+        return types.GoogleSearch(
+            search_types=types.SearchTypes(web_search=types.WebSearch(), image_search=types.ImageSearch())
+        )
+
+    @staticmethod
+    def _build_image_config(
+        model_id: str,
+        image_cfg: dict[str, Any],
+        options: ResolvedOptions,
+        event_emitter: EventEmitter,
+    ) -> types.ImageConfig | None:
+        """Builds the ImageConfig for an image model from the options and its `image_generation` config block."""
+        supported_resolutions = image_cfg.get('resolutions', []) or []
+        supported_aspect_ratios = image_cfg.get('aspect_ratios', []) or []
+
+        if not isinstance(supported_resolutions, list):
+            supported_resolutions = []
+        if not isinstance(supported_aspect_ratios, list):
+            supported_aspect_ratios = []
+
+        image_config_kwargs: dict[str, Any] = {}
+
+        # Missing/empty resolutions means the model doesn't support `image_size`.
+        if supported_resolutions and options.IMAGE_RESOLUTION:
+            if options.IMAGE_RESOLUTION not in supported_resolutions:
+                warn_msg = (
+                    f"Option IMAGE_RESOLUTION '{options.IMAGE_RESOLUTION}' is not listed in "
+                    f"supported resolutions for '{model_id}': {supported_resolutions}. "
+                    'Using it anyway; the API will likely reject it.'
+                )
+                _log_and_toast(event_emitter, warn_msg, level='warning')
+            else:
+                log.debug(f'Setting image resolution to {options.IMAGE_RESOLUTION}')
+
+            image_config_kwargs['image_size'] = options.IMAGE_RESOLUTION
+        else:
+            log.debug(
+                f"Model '{model_id}' does not declare supported image resolutions; skipping ImageConfig.image_size."
+            )
+
+        if not supported_aspect_ratios:
+            warn_msg = (
+                f"Model '{model_id}' is an image model but "
+                '`image_generation.aspect_ratios` is missing or empty. '
+                'This config entry looks malformed; using the option value anyway.'
+            )
+            _log_and_toast(event_emitter, warn_msg, level='warning')
+        elif options.IMAGE_ASPECT_RATIO and options.IMAGE_ASPECT_RATIO not in supported_aspect_ratios:
+            warn_msg = (
+                f"Option IMAGE_ASPECT_RATIO '{options.IMAGE_ASPECT_RATIO}' is not listed in "
+                f"supported aspect ratios for '{model_id}': {supported_aspect_ratios}. "
+                'Using it anyway; the API will likely reject it.'
+            )
+            _log_and_toast(event_emitter, warn_msg, level='warning')
+        elif options.IMAGE_ASPECT_RATIO:
+            log.debug(f'Setting image aspect ratio to {options.IMAGE_ASPECT_RATIO}')
+
+        if options.IMAGE_ASPECT_RATIO:
+            image_config_kwargs['aspect_ratio'] = options.IMAGE_ASPECT_RATIO
+
+        if background := Pipe._resolve_image_background(model_id, image_cfg, options.IMAGE_BACKGROUND):
+            image_config_kwargs['background'] = background
+
+        return types.ImageConfig(**image_config_kwargs) if image_config_kwargs else None
+
+    @staticmethod
+    def _resolve_image_background(model_id: str, image_cfg: dict[str, Any], background: str | None) -> str | None:
+        """Returns IMAGE_BACKGROUND if the model supports it, else None.
+
+        Background transparency is only sent to models that declare `image_generation.background`, because
+        IMAGE_BACKGROUND is a global option and older image models would reject the field.
+        """
+        if not background:
+            return None
+        if image_cfg.get('background') is not True:
+            log.info(
+                f"Model '{model_id}' does not declare `image_generation.background`; "
+                f'ignoring IMAGE_BACKGROUND={background}.'
+            )
+            return None
+        log.debug(f'Setting image background to {background}')
+        return background
+
     async def _build_gen_content_config(
         self,
         body: Body,
@@ -2516,8 +3342,12 @@ class Pipe:
         options: ResolvedOptions,
         config: dict,
         event_emitter: EventEmitter,
+        image_task: str | None = None,
     ) -> types.GenerateContentConfig:
-        """Assembles the GenerateContentConfig for a Gemini API request using ResolvedOptions."""
+        """Assembles the GenerateContentConfig for a Gemini API request using ResolvedOptions.
+
+        `image_task` is an IMAGE_TASK the model supports (see `_resolve_image_task`), or None.
+        """
         features = __metadata__.get('features', {}) or {}
         is_vertex_ai = __metadata__.get('is_vertex_ai', False)
 
@@ -2536,6 +3366,9 @@ class Pipe:
             is_thinking_model = config[model_id].get('capabilities', {}).get('thinking', False)
 
         log.debug(f"Model '{model_id}' is classified as a reasoning model: {bool(is_thinking_model)}. ")
+        if is_thinking_model and image_task == 'UPSCALE':
+            log.info('Thinking has no effect on upscaling; not sending a thinking config.')
+            is_thinking_model = False
 
         if is_thinking_model:
             # Resolved THINKING_CONFIG_RULES from options hierarchy
@@ -2567,6 +3400,7 @@ class Pipe:
                     f"Clearing requested thinking level '{chosen_level}'."
                 )
                 chosen_level = None
+            chosen_level = self._check_thinking_level(model_id, config, chosen_level, event_emitter)
 
             thinking_kwargs: dict[str, Any] = {'include_thoughts': options.SHOW_THINKING_SUMMARY}
 
@@ -2581,13 +3415,22 @@ class Pipe:
             thinking_conf = types.ThinkingConfig(**thinking_kwargs)
             log.info('Final thinking config payload:', payload=thinking_conf)
 
+        is_image_model = self._is_image_model(model_id, config)
+
+        # Nano Banana image models don't support `max_output_tokens`: it doesn't cap image tokens and
+        # setting it can make requests incomplete or fail, so it is never sent to image models.
+        max_output_tokens = body.get('max_tokens')
+        if is_image_model and max_output_tokens is not None:
+            log.info(f"Model '{model_id}' is an image model; not sending max_output_tokens={max_output_tokens}.")
+            max_output_tokens = None
+
         # TODO: Take defaults from the general front-end config.
         # system_instruction is intentionally left unset here. It will be set by the caller.
         gen_content_conf = types.GenerateContentConfig(
             temperature=body.get('temperature'),
             top_p=body.get('top_p'),
             top_k=body.get('top_k'),
-            max_output_tokens=body.get('max_tokens'),
+            max_output_tokens=max_output_tokens,
             stop_sequences=body.get('stop'),
             safety_settings=safety_settings,
             thinking_config=thinking_conf,
@@ -2600,63 +3443,15 @@ class Pipe:
             log.debug('Task model detected. Skipping tool configuration.')
             return gen_content_conf
 
-        if self._is_image_model(model_id, config):
+        if is_image_model:
             gen_content_conf.response_modalities.append('IMAGE')
 
-            image_cfg = config.get(model_id, {}).get('image_generation', {}) or {}
-            if not isinstance(image_cfg, dict):
-                image_cfg = {}
+            gen_content_conf.image_config = self._build_task_image_config(
+                model_id, self._get_image_generation_config(model_id, config), options, event_emitter, image_task
+            )
 
-            supported_resolutions = image_cfg.get('resolutions', []) or []
-            supported_aspect_ratios = image_cfg.get('aspect_ratios', []) or []
-
-            if not isinstance(supported_resolutions, list):
-                supported_resolutions = []
-            if not isinstance(supported_aspect_ratios, list):
-                supported_aspect_ratios = []
-
-            image_config_kwargs: dict[str, Any] = {}
-
-            # Missing/empty resolutions means the model doesn't support `image_size`.
-            if supported_resolutions and options.IMAGE_RESOLUTION:
-                if options.IMAGE_RESOLUTION not in supported_resolutions:
-                    warn_msg = (
-                        f"Option IMAGE_RESOLUTION '{options.IMAGE_RESOLUTION}' is not listed in "
-                        f"supported resolutions for '{model_id}': {supported_resolutions}. "
-                        'Using it anyway; the API will likely reject it.'
-                    )
-                    _log_and_toast(event_emitter, warn_msg, level='warning')
-                else:
-                    log.debug(f'Setting image resolution to {options.IMAGE_RESOLUTION}')
-
-                image_config_kwargs['image_size'] = options.IMAGE_RESOLUTION
-            else:
-                log.debug(
-                    f"Model '{model_id}' does not declare supported image resolutions; skipping ImageConfig.image_size."
-                )
-
-            if not supported_aspect_ratios:
-                warn_msg = (
-                    f"Model '{model_id}' is an image model but "
-                    '`image_generation.aspect_ratios` is missing or empty. '
-                    'This config entry looks malformed; using the option value anyway.'
-                )
-                _log_and_toast(event_emitter, warn_msg, level='warning')
-            elif options.IMAGE_ASPECT_RATIO not in supported_aspect_ratios:
-                warn_msg = (
-                    f"Option IMAGE_ASPECT_RATIO '{options.IMAGE_ASPECT_RATIO}' is not listed in "
-                    f"supported aspect ratios for '{model_id}': {supported_aspect_ratios}. "
-                    'Using it anyway; the API will likely reject it.'
-                )
-                _log_and_toast(event_emitter, warn_msg, level='warning')
-            else:
-                log.debug(f'Setting image aspect ratio to {options.IMAGE_ASPECT_RATIO}')
-
-            if options.IMAGE_ASPECT_RATIO:
-                image_config_kwargs['aspect_ratio'] = options.IMAGE_ASPECT_RATIO
-
-            if image_config_kwargs:
-                gen_content_conf.image_config = types.ImageConfig(**image_config_kwargs)
+        if image_task:
+            return self._finish_image_task_config(gen_content_conf, image_task, features, event_emitter)
 
         gen_content_conf.tools = []
 
@@ -2666,7 +3461,9 @@ class Pipe:
                 gen_content_conf.tools.append(types.Tool(enterprise_web_search=types.EnterpriseWebSearch()))
             else:
                 log.info('Using grounding with Google Search as a Tool.')
-                gen_content_conf.tools.append(types.Tool(google_search=types.GoogleSearch()))
+                gen_content_conf.tools.append(
+                    types.Tool(google_search=self._build_google_search(model_id, config, options, is_vertex_ai))
+                )
 
         # NB: It is not possible to use both Search and Code execution at the same time,
         # however, it can be changed later, so let's just handle it as a common error
@@ -2811,6 +3608,14 @@ class Pipe:
             event_emitter=event_emitter,
         )
 
+        model_id = __metadata__.get('canonical_model_id', '')
+        image_cfg = self._get_image_generation_config(model_id, model_config)
+        image_task = (
+            None
+            if __metadata__.get('task')
+            else self._resolve_image_task(model_id, image_cfg, options.IMAGE_TASK, event_emitter)
+        )
+
         # 3. Content Builder (Re-uploads files if client changed)
         builder = GeminiContentBuilder(
             messages_body=body.get('messages'),
@@ -2819,18 +3624,21 @@ class Pipe:
             event_emitter=event_emitter,
             options=options,
             files_api_manager=files_api_manager,
+            masked_editing=image_task is None and image_cfg.get('masked_editing') is True,
         )
 
         event_emitter.emit_status('Preparing request...')
         contents = await builder.build_contents()
+        if image_task:
+            contents, task_status = contents_for_image_task(image_task, contents)
+            event_emitter.emit_status(f'{task_status}...')
+        await builder.fit_request_size(contents)
 
         # 4. Configuration Building
         gen_content_conf = await self._build_gen_content_config(
-            body, __metadata__, options, model_config, event_emitter
+            body, __metadata__, options, model_config, event_emitter, image_task
         )
         gen_content_conf.system_instruction = builder.system_prompt
-
-        model_id = __metadata__.get('canonical_model_id', '')
 
         # Check for image/system prompt compatibility
         is_image_model = self._is_image_model(model_id, model_config)
@@ -2851,13 +3659,12 @@ class Pipe:
         is_streaming_request = body.get('stream', True)
         use_streaming_api = is_streaming_request
 
-        # the Google GenAI SDK's streaming method often raises a "chunk too big" error
-        # if a high-resolution image is requested. We avoid this by forcing
-        # a non-streaming SDK call, while still yielding the result as a stream to OWUI.
-        if use_streaming_api and options.IMAGE_RESOLUTION in ['2K', '4K']:
+        # High-resolution images and image tasks use a non-streaming SDK call; the result is still yielded as a
+        # stream to OWUI.
+        if use_streaming_api and self._needs_non_streaming_call(is_image_model, options.IMAGE_RESOLUTION, image_task):
             log.info(
-                f'Forcing non-streaming SDK call due to {options.IMAGE_RESOLUTION} resolution '
-                "to avoid GenAI SDK 'chunk too big' errors."
+                f'Forcing non-streaming SDK call (IMAGE_TASK {image_task}, resolution {options.IMAGE_RESOLUTION}): '
+                'image responses arrive in one chunk.'
             )
             use_streaming_api = False
 
@@ -3243,11 +4050,13 @@ class Pipe:
         else:
             log.warning('Image part has no mime_type or data, cannot upload image. Returning a placeholder message.')
 
-        markdown_text = (
-            f'![Generated Image]({image_url})'
-            if image_url
-            else '*An error occurred while trying to store this model generated image.*'
-        )
+        if not image_url:
+            markdown_text = '*An error occurred while trying to store this model generated image.*'
+        elif 'svg' in (mime_type or ''):
+            # Layered SVG output comes with a PNG preview that is shown inline, so the SVG is offered as a download.
+            markdown_text = f'\n\n[Download the layered SVG]({image_url})\n\n'
+        else:
+            markdown_text = f'![Generated Image]({image_url})'
         return markdown_text, image_url
 
     async def _upload_image(

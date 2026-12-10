@@ -70,7 +70,8 @@ The filter's operation can be summarized as follows:
     *   It checks for `GroundingMetadata` that the pipe may have stored in the request state (`__request__.app.state`).
     *   If grounding metadata is found (indicating the response was grounded), it processes the model's response text to **add `[index]` style citation markers** based on the `grounding_supports` and `grounding_chunks` information provided by the API. The response text in `body["messages"][-1]["content"]` is updated with these markers.
     *   It initiates a background task to **resolve the original source URLs** (e.g., following redirects) found in the grounding metadata. Once resolved, it **emits a `chat:completion` event containing the resolved source information** for display in the UI's source panel.
-    *   It **emits a `status` event** containing the actual Google search queries used by the model, often including links to the search results pages.
+    *   Sources are emitted whenever the metadata has grounding chunks, even without `grounding_supports` (image responses usually have none). Image search results (`grounding_chunks[].image`) are listed with a link to the page that contains the image (`source_uri`), not to the image file, as Google's display requirements for image search ask.
+    *   It **emits a `status` event** containing the actual Google search queries used by the model (web and image search queries), often including links to the search results pages.
     *   The original `TODO` regarding citation marker *removal* from the *input* prompt remains a separate potential future feature.
 
 ## Dependencies
