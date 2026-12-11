@@ -22,7 +22,7 @@ Here's a breakdown of implemented and planned features for the Gemini Manifold p
 -   [x] Video input support (other than YouTube URLs)
 -   [x] Audio input support
 -   [x] Google Files API
--   [x] Grounding with Google Search (Gemini Manifold Companion >= 1.2.0 required)
+-   [x] Grounding with Google Search (Gemini Manifold Companion >= 1.2.0 required), with Google's search suggestions under the reply (see [Search suggestions](#search-suggestions))
 -   [x] Grounding with Google Maps (Gemini Manifold Companion >= 1.7.0 required). If you want to toggle this just like reasoning then install [Google Maps Grounding](../../../plugins/filters/gemini_map_grounding_toggle.py) filter function.
 -   [x] Display citations in the front-end. (Gemini Manifold Companion >= 1.5.0 required)
 -   [x] Permissive safety settings (Gemini Manifold Companion >= 1.3.0 required)
@@ -114,8 +114,24 @@ This needs the Files API: it is not used when `USE_FILES_API` is off or in tempo
 ### Limitations
 
 -   On the Gemini Developer API the plugin cannot choose the output format (the API rejects `output_mime_type`). With the format unset, the API returns transparent images as PNG and opaque images as JPEG, so `IMAGE_BACKGROUND: TRANSPARENT` gives RGBA PNGs. The plugin stores whatever format the API returns.
--   Google requires apps that use Search grounding to show the search suggestions the API returns (`searchEntryPoint`). The companion filter does not display them yet.
+-   With Search grounding, the reply ends with Google's search suggestions (see [Search suggestions](#search-suggestions)).
 -   The model config is fetched from `MODEL_CONFIG_PATH` (the companion filter's setting). Models only get the options above if that YAML has their `image_generation` entries.
+
+## Search suggestions
+
+The [Gemini API terms](https://ai.google.dev/gemini-api/terms#grounding-with-google-search) require that a reply grounded with Google Search is shown with the Search Suggestions the API returns, and that using a suggestion takes the user straight to its Google Search results page.
+
+The plugin adds them as the last line of the reply, under a horizontal rule:
+
+> Google Search suggestions: [euro 2024 final](https://www.google.com/search?q=euro+2024+final) · [euro 2024 top scorer](https://www.google.com/search?q=euro+2024+top+scorer)
+
+Each link has the text and the URL Google returned. The line is not sent back to the model in later turns, and the plugin does not track clicks.
+
+Google returns the suggestions as styled HTML (`searchEntryPoint.renderedContent`), and the plugin shows plain links instead. Open WebUI can only show HTML from a plugin in a sandboxed iframe (an embed), which it draws above the reply. A page opened from that sandbox stays sandboxed, and Google Search refuses to load there (the browser shows "www.google.com is blocked"). Links in the reply text open normally. If Open WebUI adds `allow-popups-to-escape-sandbox` to its embeds, the HTML could be shown as it is.
+
+-   The line is part of the reply, so Open WebUI saves it with the chat, and it is included when the reply is copied or read aloud. The terms allow keeping the text of grounded replies in a user's chat history, but do not mention keeping Search Suggestions. Decide whether this storage fits your deployment.
+-   If the suggestions HTML has no links the plugin recognizes, it links the search queries instead.
+-   Titles, tags and other Open WebUI tasks do not get the line.
 
 ## Troubleshooting
 
