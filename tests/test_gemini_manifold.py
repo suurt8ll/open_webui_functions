@@ -1270,6 +1270,32 @@ def test_gemini_4_argon_aliases_carbon(models_yaml_config):
     assert carbon['pricing']['caching'][0]['price_per_million'] == 0.2
 
 
+@pytest.mark.parametrize(
+    'model_id, served_by',
+    [
+        ('gemini-3.7-flash', 'gemini-3.8-flash'),
+        ('gemini-3.5-flash', 'gemini-3.6-flash'),
+        ('gemini-3.1-flash-lite-preview', 'gemini-3.1-flash-lite'),
+        ('gemini-2.5-pro', 'gemini-3.8-flash'),
+        ('gemini-2.5-flash', 'gemini-3.5-flash-lite'),
+    ],
+)
+def test_rerouted_models_alias_the_model_that_serves_them(models_yaml_config, model_id, served_by):
+    assert models_yaml_config[model_id] == models_yaml_config[served_by]
+
+
+@pytest.mark.parametrize('model_id', ['gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-3-pro-preview'])
+def test_shut_down_models_are_removed(models_yaml_config, model_id):
+    assert model_id not in models_yaml_config
+
+
+def test_gemini_3_8_flash_standard_pricing(models_yaml_config):
+    pricing = models_yaml_config['gemini-3.8-flash']['pricing']
+    assert pricing['input'][0]['price_per_million'] == 1.5
+    assert pricing['output'][0]['price_per_million'] == 7.5
+    assert pricing['caching'][0]['price_per_million'] == 0.15
+
+
 @pytest.mark.parametrize('value', ['upscale', ' Upscale ', 'UPSCALE'])
 def test_image_task_option_is_case_insensitive(value):
     assert Pipe.Valves(IMAGE_TASK=value).IMAGE_TASK == 'UPSCALE'
