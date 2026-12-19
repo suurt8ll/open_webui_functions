@@ -1016,6 +1016,18 @@ def test_companion_admin_only_fields_empty(companion_filter_fixture):
 # endregion Test companion filter `_resolve_options`
 
 
+def test_companion_permissive_safety_settings():
+    settings = {s.category: s.threshold for s in Filter._get_permissive_safety_settings()}
+    harm, block = gemini_types.HarmCategory, gemini_types.HarmBlockThreshold
+    assert settings == {
+        harm.HARM_CATEGORY_HARASSMENT: block.OFF,
+        harm.HARM_CATEGORY_HATE_SPEECH: block.OFF,
+        harm.HARM_CATEGORY_SEXUALLY_EXPLICIT: block.OFF,
+        harm.HARM_CATEGORY_DANGEROUS_CONTENT: block.OFF,
+        harm.HARM_CATEGORY_CIVIC_INTEGRITY: block.BLOCK_NONE,
+    }
+
+
 @pytest.mark.asyncio
 async def test_companion_emits_image_search_sources_without_supports(companion_filter_fixture):
     """Image search sources link to the page containing the image, even when the response has no supports."""
