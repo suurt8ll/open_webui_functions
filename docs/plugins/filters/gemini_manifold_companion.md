@@ -31,9 +31,6 @@ The `gemini_manifold_companion.py` filter enhances the functionality of the "Gem
 The filter is configured via a "Valves" settings menu accessible by clicking the gear icon associated with the filter in Open WebUI. The following settings are available:
 
 *   **Set Temp To Zero:** *(Enabled/Disabled)* When enabled, the filter will override the temperature setting and set it to `0` for grounded answers, as recommended by Google.
-*   **Grounding Dynamic Retrieval Threshold:** *(Default/Custom)* This setting controls the dynamic retrieval threshold for Google Search grounding.
-    *   **Default:** Uses Google's default threshold value. Refer to the [Google Gemini API documentation on grounding](https://ai.google.dev/gemini-api/docs/grounding?lang=python#dynamic-threshold) for more information.
-    *   **Custom:** Allows specifying a custom threshold value. Consult the Google documentation for information on acceptable values and their impact. This setting is only supported for Gemini 1.0 and 1.5 models.
 *   **USE_PERMISSIVE_SAFETY:** *(Enabled/Disabled)* When enabled, the filter will add permissive safety settings to the request payload, potentially allowing the model to generate responses that might otherwise be blocked by default safety filters. Refer to Google's safety settings documentation for details.
 *   **BYPASS_BACKEND_RAG:** *(Enabled/Disabled)* When enabled, the filter intercepts document uploads, prevents Open WebUI's backend RAG from processing them, and signals the `gemini_manifold.py` pipe to handle the raw documents directly with the Gemini API. **Note: This feature is not supported in temporary ('local') chats.**
 

@@ -475,7 +475,7 @@ class Filter:
                 features['google_code_execution'] = True
         if valves.USE_PERMISSIVE_SAFETY:
             log.info('Adding permissive safety settings to `__metadata__`.')
-            __metadata__['safety_settings'] = self._get_permissive_safety_settings(canonical_model_name)
+            __metadata__['safety_settings'] = self._get_permissive_safety_settings()
         if valves.BYPASS_BACKEND_RAG:
             chat_id = __metadata__.get('chat_id')
             chat_id_str = chat_id if isinstance(chat_id, str) else ''
@@ -933,10 +933,11 @@ class Filter:
 
     # region 1.3 Get permissive safety settings
 
-    def _get_permissive_safety_settings(self, model_name: str) -> list[types.SafetySetting]:
-        """Get safety settings based on model name and permissive setting."""
+    @staticmethod
+    def _get_permissive_safety_settings() -> list[types.SafetySetting]:
+        """Returns the relaxed safety settings sent when USE_PERMISSIVE_SAFETY is enabled."""
 
-        # Settings supported by most models
+        # CIVIC_INTEGRITY stays at BLOCK_NONE: only the retired Gemini 2.0 Flash accepted OFF for it.
         category_threshold_map = {
             types.HarmCategory.HARM_CATEGORY_HARASSMENT: types.HarmBlockThreshold.OFF,
             types.HarmCategory.HARM_CATEGORY_HATE_SPEECH: types.HarmBlockThreshold.OFF,
@@ -944,27 +945,6 @@ class Filter:
             types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: types.HarmBlockThreshold.OFF,
             types.HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY: types.HarmBlockThreshold.BLOCK_NONE,
         }
-
-        # Older models use BLOCK_NONE
-        if model_name in [
-            'gemini-1.5-pro-001',
-            'gemini-1.5-flash-001',
-            'gemini-1.5-flash-8b-exp-0827',
-            'gemini-1.5-flash-8b-exp-0924',
-            'gemini-pro',
-            'gemini-1.0-pro',
-            'gemini-1.0-pro-001',
-        ]:
-            for category in category_threshold_map:
-                category_threshold_map[category] = types.HarmBlockThreshold.BLOCK_NONE
-
-        # Gemini 2.0 Flash supports CIVIC_INTEGRITY OFF
-        if model_name in [
-            'gemini-2.0-flash',
-            'gemini-2.0-flash-001',
-            'gemini-2.0-flash-exp',
-        ]:
-            category_threshold_map[types.HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY] = types.HarmBlockThreshold.OFF
 
         log.debug(f'Safety settings: {str({k.value: v.value for k, v in category_threshold_map.items()})}')
 

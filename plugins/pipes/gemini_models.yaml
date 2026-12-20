@@ -3,6 +3,8 @@
 # Source for aspect ratios: https://ai.google.dev/gemini-api/docs/image-generation#aspect_ratios_and_image_size
 # Source for pricing: https://ai.google.dev/gemini-api/docs/pricing
 # Prices are per 1 million tokens in USD.
+# An id whose requests Google serves with another model is a YAML alias of that model's entry (`id: *anchor`).
+# PyYAML anchor names cannot contain dots, so anchors write the dots in a model id as hyphens.
 
 
 
@@ -127,9 +129,10 @@ gemini-4-neon:
     live_api: false
     search_grounding: true
     structured_outputs: true
-    # Supported thinking levels: LOW, MEDIUM, HIGH (default), XHIGH. MINIMAL is rejected with an error.
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH", "XHIGH"]
   pricing:
     # Not available on the Free tier.
     input:
@@ -167,9 +170,10 @@ gemini-4-hydrogen:
     live_api: false
     search_grounding: true
     structured_outputs: true
-    # Supported thinking levels: LOW, MEDIUM, HIGH, XHIGH.
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH", "XHIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
@@ -183,7 +187,7 @@ gemini-4-hydrogen:
       - up_to_tokens: null
         price_per_million: 0.075
 
-gemini-4-carbon:
+gemini-4-carbon: &gemini-4-carbon
   description: "Our most capable reasoning model, built for complex software engineering, mathematical and scientific problem solving, high factual accuracy, autonomous multi-step agents, and long decode up to 1M tokens."
   # knowledge_cutoff: not published by Google.
   latest_update: "2026-11"
@@ -208,61 +212,25 @@ gemini-4-carbon:
     live_api: false
     search_grounding: true
     structured_outputs: true
-    # Supported thinking levels: LOW, MEDIUM, HIGH.
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     # Not available on the Free tier.
-    # Introductory pricing through 2026-11-30; standard pricing from 2026-12-01 is input 4.00, output 20.00, caching 0.20.
     input:
       - up_to_tokens: null
-        price_per_million: 2.00
+        price_per_million: 4.00
     output:
       - up_to_tokens: null
-        price_per_million: 10.00
+        price_per_million: 20.00
     caching:
       - up_to_tokens: null
-        price_per_million: 0.10
+        price_per_million: 0.20
 
-gemini-4-argon:
-  description: "Our flagship reasoning model, built for complex software engineering, deep mathematical and scientific problem solving, autonomous multi-step agents, and long-decode generation up to 1M tokens."
-  # knowledge_cutoff: not published by Google.
-  latest_update: "2026-10"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio, PDF]
-    outputs: [Text]
-  tokens:
-    # Context window is a unified input + output limit.
-    input: 1048576
-    # Default synchronous limit. Up to 1048576 with long decode (not used by this pipe).
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    # Implicit caching only. Explicit caching (cachedContents) is not supported.
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: true
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    # Not available on the Free tier.
-    # Introductory pricing through 2026-11-30; standard pricing from 2026-12-01 is input 4.00, output 20.00, caching 0.20.
-    input:
-      - up_to_tokens: null
-        price_per_million: 2.00
-    output:
-      - up_to_tokens: null
-        price_per_million: 10.00
-    caching:
-      - up_to_tokens: null
-        price_per_million: 0.10
+# Deprecated on 2026-12-15. Requests from existing projects are served by gemini-4-carbon and billed at
+# Carbon's rates; new projects cannot call it.
+gemini-4-argon: *gemini-4-carbon
 
 gemini-nano-banana-2.1:
   description: "Latest high-efficiency image generation and conversational editing model (Nano Banana 2.1). Flash-level speed and cost with improved visual quality, prompt adherence, multi-turn character consistency and text rendering. Supports Google Search grounding and 1K/2K/4K output."
@@ -306,7 +274,7 @@ gemini-nano-banana-2.1:
       - up_to_tokens: null
         price_per_million: 30.00
 
-gemini-3.8-flash:
+gemini-3.8-flash: &gemini-3-8-flash
   description: "Gemini 3.8 Flash is our most intelligent Flash model, engineered for long-horizon software engineering, autonomous agents, and complex enterprise workflows—all with the speed and cost efficiency of Flash."
   knowledge_cutoff: "2026-03"
   latest_update: "2026-09"
@@ -330,19 +298,21 @@ gemini-3.8-flash:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
-    # Introductory pricing through 2026-12-31; standard pricing from 2027-01-01 is input 1.50, output 7.50, caching 0.15.
+    # Standard pricing from 2027-01-01 (introductory pricing through 2026-12-31 was 0.75 / 3.75 / 0.075).
     input:
       - up_to_tokens: null
-        price_per_million: 0.75
+        price_per_million: 1.50
     output:
       - up_to_tokens: null
-        price_per_million: 3.75
+        price_per_million: 7.50
     caching:
       - up_to_tokens: null
-        price_per_million: 0.075
+        price_per_million: 0.15
 
 gemini-3.1-flash-lite-image:
   description: "Our smallest and most cost effective image generation and editing model, built for at scale usage."
@@ -384,45 +354,10 @@ gemini-3.1-flash-lite-image:
       - up_to_tokens: null
         price_per_million: 30.00
 
-gemini-3.7-flash:
-  description: "Gemini 3.7 Flash is the next iteration in the Gemini 3 series of highly-capable, natively multimodal, reasoning models."
-  knowledge_cutoff: "2026-03"
-  latest_update: "2026-08"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio, PDF]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: true
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    free_tier: true
-    excluded_features: [search_grounding, grounding_google_maps]
-    # Introductory pricing through 2026-12-31; standard pricing from 2027-01-01 is input 1.50, output 7.50, caching 0.15.
-    input:
-      - up_to_tokens: null
-        price_per_million: 0.75
-    output:
-      - up_to_tokens: null
-        price_per_million: 3.75
-    caching:
-      - up_to_tokens: null
-        price_per_million: 0.075
+# Retired in Google AI Studio; the API endpoint stays up and serves gemini-3.8-flash.
+gemini-3.7-flash: *gemini-3-8-flash
 
-gemini-3.6-flash:
+gemini-3.6-flash: &gemini-3-6-flash
   description: "Our most token-efficient Flash model, combining frontier intelligence with strong agentic, coding, and search performance while using significantly fewer output tokens than Gemini 3.5 Flash, at a lower price."
   knowledge_cutoff: "2026-03"
   latest_update: "2026-07"
@@ -446,9 +381,12 @@ gemini-3.6-flash:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
+    # Standard pricing from 2027-01-01 (introductory pricing through 2026-12-31 was 0.75 / 3.75 / 0.075).
     input:
       - up_to_tokens: null
         price_per_million: 1.50
@@ -459,7 +397,7 @@ gemini-3.6-flash:
       - up_to_tokens: null
         price_per_million: 0.15
 
-gemini-3.5-flash-lite:
+gemini-3.5-flash-lite: &gemini-3-5-flash-lite
   description: "A high-efficiency, low-latency model with upgraded agentic capabilities, optimized for cost-effective, high-throughput workloads."
   knowledge_cutoff: "2026-03"
   latest_update: "2026-07"
@@ -483,6 +421,8 @@ gemini-3.5-flash-lite:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MINIMAL). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding]
@@ -496,44 +436,11 @@ gemini-3.5-flash-lite:
       - up_to_tokens: null
         price_per_million: 0.03
 
-gemini-3.5-flash:
-  description: "Gemini 3.5 Flash provides sustained frontier-level intelligence optimized for real-world tasks at a higher speed and lower cost. Designed for the agentic era, it excels at sub-agent deployment, multi-step workflows, and long-horizon tasks at scale. This model is particularly effective for rapid agentic loops involving complex coding cycles and iterations."
-  knowledge_cutoff: "2025-01"
-  latest_update: "2026-05"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio, PDF]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: true
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    free_tier: true
-    excluded_features: [search_grounding, grounding_google_maps]
-    input:
-      - up_to_tokens: null
-        price_per_million: 1.50
-    output:
-      - up_to_tokens: null
-        price_per_million: 9.00
-    caching:
-      - up_to_tokens: null
-        price_per_million: 0.15
+# Retired in Google AI Studio; the API endpoint stays up and serves gemini-3.6-flash. Google does not say
+# which rates apply and no longer lists 3.5 Flash on the pricing page, so 3.6 Flash rates are assumed.
+gemini-3.5-flash: *gemini-3-6-flash
 
-gemini-3.1-flash-lite:
+gemini-3.1-flash-lite: &gemini-3-1-flash-lite
   description: "Gemini 3.1 Flash-Lite is a low-latency, cost-effective multimodal model optimized for high-frequency, lightweight tasks. The model supports text, image, video, audio, and PDF inputs, and is designed for high-volume agentic workflows, simple data extraction, and applications where latency and API cost are the primary constraints."
   knowledge_cutoff: "2025-01"
   latest_update: "2026-05"
@@ -557,6 +464,8 @@ gemini-3.1-flash-lite:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MINIMAL). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding]
@@ -570,42 +479,9 @@ gemini-3.1-flash-lite:
       - up_to_tokens: null
         price_per_million: 0.025
 
-gemini-3.1-flash-lite-preview:
-  description: "Our most cost-efficient multimodal model, offering the fastest performance for high-frequency, lightweight tasks. Gemini 3.1 Flash-Lite is best for high-volume agentic tasks, simple data extraction, and extremely low-latency applications where budget and speed are the primary constraints."
-  knowledge_cutoff: "2025-01"
-  latest_update: "2026-03"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio, PDF]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: false
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    free_tier: true
-    excluded_features: [search_grounding]
-    input:
-      - up_to_tokens: null
-        price_per_million: 0.25
-    output:
-      - up_to_tokens: null
-        price_per_million: 1.50
-    caching:
-      - up_to_tokens: null
-        price_per_million: 0.025
+# Shut down on 2026-05-25 per Google's deprecations page, but the endpoint still answers, served by
+# gemini-3.1-flash-lite.
+gemini-3.1-flash-lite-preview: *gemini-3-1-flash-lite
 
 gemini-3.1-flash-image:
   description: "Pro-level visual intelligence with Flash-speed efficiency and reality-grounded generation capabilities."
@@ -673,6 +549,8 @@ gemini-3-flash-preview:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding]
@@ -685,47 +563,6 @@ gemini-3-flash-preview:
     caching:
       - up_to_tokens: null
         price_per_million: 0.05
-
-gemini-3-pro-preview:
-  description: "The best model in the world for multimodal understanding, and our most powerful agentic and vibe-coding model yet."
-  knowledge_cutoff: "2025-01"
-  latest_update: "2025-11"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio, PDF]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: false
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    input:
-      - up_to_tokens: 200000
-        price_per_million: 2.00
-      - up_to_tokens: null
-        price_per_million: 4.00
-    output:
-      - up_to_tokens: 200000
-        price_per_million: 12.00
-      - up_to_tokens: null
-        price_per_million: 18.00
-    caching:
-      - up_to_tokens: 200000
-        price_per_million: 0.20
-      - up_to_tokens: null
-        price_per_million: 0.40
 
 gemini-3.1-pro-preview:
   description: "Refines the performance and reliability of the Gemini 3 Pro series with better thinking, improved token efficiency, and more grounded, factually consistent responses. Optimized for software engineering and agentic workflows requiring precise tool usage and reliable multi-step execution."
@@ -751,6 +588,8 @@ gemini-3.1-pro-preview:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     input:
       - up_to_tokens: 200000
@@ -792,6 +631,8 @@ gemini-3.1-pro-preview-customtools:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports. Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     input:
       - up_to_tokens: 200000
@@ -833,6 +674,8 @@ gemini-3-pro-image:
     structured_outputs: true
     thinking: true
     url_context: false
+  # Thinking levels the model supports. Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   image_generation:
     resolutions: ["1K", "2K", "4K"]
     aspect_ratios: ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]
@@ -847,79 +690,13 @@ gemini-3-pro-image:
       - up_to_tokens: null
         price_per_million: 120.00
 
-gemini-2.5-pro:
-  description: "Our state-of-the-art thinking model, capable of reasoning over complex problems in code, math, and STEM."
-  knowledge_cutoff: "2025-01"
-  latest_update: "2025-11"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio, PDF]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: true
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    free_tier: true
-    excluded_features: [search_grounding, grounding_google_maps]
-    input:
-      - up_to_tokens: 200000
-        price_per_million: 1.25
-      - up_to_tokens: null
-        price_per_million: 2.50
-    output:
-      - up_to_tokens: 200000
-        price_per_million: 10.00
-      - up_to_tokens: null
-        price_per_million: 15.00
-    caching:
-      - up_to_tokens: null
-        price_per_million: 0.31
+# Deprecated on 2026-12-01: the endpoint serves gemini-3.8-flash, billed at Gemini 3.8 Flash rates.
+# The pipe still treats this id as Gemini 2.5 and sends thinking budgets, which the API accepts.
+gemini-2.5-pro: *gemini-3-8-flash
 
-gemini-2.5-flash:
-  description: "Our best model in terms of price-performance, offering well-rounded capabilities."
-  knowledge_cutoff: "2025-01"
-  latest_update: "2025-11"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: true
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    free_tier: true
-    input:
-      - up_to_tokens: null
-        price_per_million: 0.30
-    output:
-      - up_to_tokens: null
-        price_per_million: 2.50
+# Deprecated on 2026-12-01: the endpoint serves gemini-3.5-flash-lite, billed at Gemini 3.5 Flash-Lite
+# rates. The pipe still treats this id as Gemini 2.5 and sends thinking budgets, which the API accepts.
+gemini-2.5-flash: *gemini-3-5-flash-lite
 
 gemini-2.5-flash-image:
   description: "Our state-of-the-art image generation and editing model."
@@ -991,69 +768,3 @@ gemini-2.5-flash-lite:
     output:
       - up_to_tokens: null
         price_per_million: 0.40
-
-gemini-2.0-flash:
-  description: "Our second generation workhorse model, with a 1 million token context window."
-  knowledge_cutoff: "2024-08"
-  latest_update: "2025-02"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 8192
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: true
-    file_search: false
-    function_calling: true
-    grounding_google_maps: true
-    image_generation: false
-    live_api: true
-    search_grounding: true
-    structured_outputs: true
-    thinking: false # Experimental
-    url_context: false
-  pricing:
-    free_tier: true
-    input:
-      - up_to_tokens: null
-        price_per_million: 0.10
-    output:
-      - up_to_tokens: null
-        price_per_million: 0.40
-
-gemini-2.0-flash-lite:
-  description: "Our second generation small workhorse model, with a 1 million token context window."
-  knowledge_cutoff: "2024-08"
-  latest_update: "2025-02"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio]
-    outputs: [Text]
-  tokens:
-    input: 1048576
-    output: 8192
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    caching: true
-    code_execution: false
-    file_search: false
-    function_calling: true
-    grounding_google_maps: false
-    image_generation: false
-    live_api: false
-    search_grounding: false
-    structured_outputs: true
-    thinking: false
-    url_context: false
-  pricing:
-    free_tier: true
-    input:
-      - up_to_tokens: null
-        price_per_million: 0.075
-    output:
-      - up_to_tokens: null
-        price_per_million: 0.30
