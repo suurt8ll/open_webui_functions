@@ -1197,6 +1197,14 @@ async def _build_task_config(
     return conf, mock_toast
 
 
+def test_gemini_4_helium_aliases_gemini_helium(models_yaml_config):
+    helium = models_yaml_config['gemini-helium']
+    assert models_yaml_config['gemini-4-helium'] == helium
+    assert helium['capabilities']['thinking'] is True
+    assert helium['pricing']['free_tier'] is True
+    assert helium['pricing']['excluded_features'] == ['search_grounding', 'grounding_google_maps']
+
+
 def test_image_model_thinking_levels_in_yaml(models_yaml_config):
     assert models_yaml_config['gemini-nano-banana-3']['thinking_levels'] == ['MINIMAL', 'MEDIUM', 'HIGH']
     assert models_yaml_config['gemini-nano-banana-2.1']['thinking_levels'] == ['MINIMAL', 'MEDIUM', 'HIGH']
@@ -1214,6 +1222,9 @@ def test_image_model_thinking_levels_in_yaml(models_yaml_config):
         ('gemini-3.1-flash-image', 'MEDIUM', None),
         # Models without `thinking_levels` get any level.
         ('gemini-4-neon', 'LOW', 'LOW'),
+        # gemini-helium has no version number in its id; it must still be treated as Gemini 3+.
+        ('gemini-helium', 'MINIMAL', 'MINIMAL'),
+        ('gemini-4-helium', 'XHIGH', 'XHIGH'),
     ],
 )
 async def test_unsupported_thinking_level_is_dropped(
