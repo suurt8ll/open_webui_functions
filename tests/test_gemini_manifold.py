@@ -47,6 +47,7 @@ from plugins.filters.gemini_manifold_companion import (
     _resolve_options as _companion_resolve_options,
 )
 from plugins.pipes.gemini_manifold import (
+    _THINKING_LEVELS,
     FilesAPIError,
     GeminiContentBuilder,
     ImageInput,
@@ -1220,7 +1221,7 @@ def test_image_model_thinking_levels_in_yaml(models_yaml_config):
         ('gemini-nano-banana-3', 'LOW', None),
         ('gemini-nano-banana-3', 'XHIGH', None),
         ('gemini-3.1-flash-image', 'MEDIUM', None),
-        # Models without `thinking_levels` get any level.
+        # A level in the model's `thinking_levels` is kept.
         ('gemini-4-neon', 'LOW', 'LOW'),
         # gemini-helium has no version number in its id; it must still be treated as Gemini 3+.
         ('gemini-helium', 'MINIMAL', 'MINIMAL'),
@@ -1235,6 +1236,49 @@ async def test_unsupported_thinking_level_is_dropped(
     assert conf.thinking_config is not None
     assert conf.thinking_config.thinking_level == expected
     assert mock_toast.called is (expected is None)
+
+
+def test_thinking_levels_lists_use_known_levels(models_yaml_config):
+    for model_id, entry in models_yaml_config.items():
+        levels = entry.get('thinking_levels')
+        if levels is not None:
+            assert levels, model_id
+            assert set(levels) <= set(_THINKING_LEVELS), model_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model_id, level, expected',
+    [
+        # The API rejects these levels with a 400 error (checked live on 2026-12-19), so the pipe must not send them.
+        ('gemini-4-neon', 'MINIMAL', None),
+        ('gemini-4-hydrogen', 'MINIMAL', None),
+        ('gemini-4-carbon', 'XHIGH', None),
+        ('gemini-4-argon', 'MINIMAL', None),
+        ('gemini-3.8-flash', 'XHIGH', None),
+        ('gemini-3.1-pro-preview', 'MINIMAL', None),
+        ('gemini-3.6-flash', 'XHIGH', None),
+        # Supported levels are still sent.
+        ('gemini-4-neon', 'XHIGH', 'XHIGH'),
+        ('gemini-4-argon', 'HIGH', 'HIGH'),
+        ('gemini-3.6-flash', 'MINIMAL', 'MINIMAL'),
+    ],
+)
+async def test_text_model_thinking_levels(pipe_instance_fixture, models_yaml_config, model_id, level, expected):
+    pipe, _ = pipe_instance_fixture
+    conf, mock_toast = await _build_task_config(pipe, model_id, models_yaml_config, None, THINKING_CONFIG_RULES=level)
+    assert conf.thinking_config is not None
+    assert conf.thinking_config.thinking_level == expected
+    assert mock_toast.called is (expected is None)
+
+
+def test_gemini_4_argon_aliases_carbon(models_yaml_config):
+    carbon = models_yaml_config['gemini-4-carbon']
+    assert models_yaml_config['gemini-4-argon'] == carbon
+    # Introductory pricing ended on 2026-11-30.
+    assert carbon['pricing']['input'][0]['price_per_million'] == 4.0
+    assert carbon['pricing']['output'][0]['price_per_million'] == 20.0
+    assert carbon['pricing']['caching'][0]['price_per_million'] == 0.2
 
 
 @pytest.mark.parametrize('value', ['upscale', ' Upscale ', 'UPSCALE'])

@@ -127,9 +127,10 @@ gemini-4-neon:
     live_api: false
     search_grounding: true
     structured_outputs: true
-    # Supported thinking levels: LOW, MEDIUM, HIGH (default), XHIGH. MINIMAL is rejected with an error.
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH", "XHIGH"]
   pricing:
     # Not available on the Free tier.
     input:
@@ -167,9 +168,10 @@ gemini-4-hydrogen:
     live_api: false
     search_grounding: true
     structured_outputs: true
-    # Supported thinking levels: LOW, MEDIUM, HIGH, XHIGH.
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH", "XHIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
@@ -183,7 +185,7 @@ gemini-4-hydrogen:
       - up_to_tokens: null
         price_per_million: 0.075
 
-gemini-4-carbon:
+gemini-4-carbon: &gemini-4-carbon
   description: "Our most capable reasoning model, built for complex software engineering, mathematical and scientific problem solving, high factual accuracy, autonomous multi-step agents, and long decode up to 1M tokens."
   # knowledge_cutoff: not published by Google.
   latest_update: "2026-11"
@@ -208,61 +210,25 @@ gemini-4-carbon:
     live_api: false
     search_grounding: true
     structured_outputs: true
-    # Supported thinking levels: LOW, MEDIUM, HIGH.
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     # Not available on the Free tier.
-    # Introductory pricing through 2026-11-30; standard pricing from 2026-12-01 is input 4.00, output 20.00, caching 0.20.
     input:
       - up_to_tokens: null
-        price_per_million: 2.00
+        price_per_million: 4.00
     output:
       - up_to_tokens: null
-        price_per_million: 10.00
+        price_per_million: 20.00
     caching:
       - up_to_tokens: null
-        price_per_million: 0.10
+        price_per_million: 0.20
 
-gemini-4-argon:
-  description: "Our flagship reasoning model, built for complex software engineering, deep mathematical and scientific problem solving, autonomous multi-step agents, and long-decode generation up to 1M tokens."
-  # knowledge_cutoff: not published by Google.
-  latest_update: "2026-10"
-  supported_data_types:
-    inputs: [Text, Image, Video, Audio, PDF]
-    outputs: [Text]
-  tokens:
-    # Context window is a unified input + output limit.
-    input: 1048576
-    # Default synchronous limit. Up to 1048576 with long decode (not used by this pipe).
-    output: 65536
-  capabilities:
-    audio_generation: false
-    batch_api: true
-    # Implicit caching only. Explicit caching (cachedContents) is not supported.
-    caching: true
-    code_execution: true
-    file_search: true
-    function_calling: true
-    grounding_google_maps: true
-    image_generation: false
-    live_api: false
-    search_grounding: true
-    structured_outputs: true
-    thinking: true
-    url_context: true
-  pricing:
-    # Not available on the Free tier.
-    # Introductory pricing through 2026-11-30; standard pricing from 2026-12-01 is input 4.00, output 20.00, caching 0.20.
-    input:
-      - up_to_tokens: null
-        price_per_million: 2.00
-    output:
-      - up_to_tokens: null
-        price_per_million: 10.00
-    caching:
-      - up_to_tokens: null
-        price_per_million: 0.10
+# Deprecated on 2026-12-15. Requests from existing projects are served by gemini-4-carbon and billed at
+# Carbon's rates; new projects cannot call it.
+gemini-4-argon: *gemini-4-carbon
 
 gemini-nano-banana-2.1:
   description: "Latest high-efficiency image generation and conversational editing model (Nano Banana 2.1). Flash-level speed and cost with improved visual quality, prompt adherence, multi-turn character consistency and text rendering. Supports Google Search grounding and 1K/2K/4K output."
@@ -330,6 +296,8 @@ gemini-3.8-flash:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
@@ -408,6 +376,8 @@ gemini-3.7-flash:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (requests are served by gemini-3.8-flash). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
@@ -446,6 +416,8 @@ gemini-3.6-flash:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MEDIUM). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
@@ -483,6 +455,8 @@ gemini-3.5-flash-lite:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MINIMAL). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding]
@@ -520,6 +494,8 @@ gemini-3.5-flash:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (requests are served by gemini-3.6-flash). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding, grounding_google_maps]
@@ -557,6 +533,8 @@ gemini-3.1-flash-lite:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default MINIMAL). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding]
@@ -594,6 +572,8 @@ gemini-3.1-flash-lite-preview:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (requests are served by gemini-3.1-flash-lite). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding]
@@ -673,6 +653,8 @@ gemini-3-flash-preview:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   pricing:
     free_tier: true
     excluded_features: [search_grounding]
@@ -751,6 +733,8 @@ gemini-3.1-pro-preview:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports (default HIGH). Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     input:
       - up_to_tokens: 200000
@@ -792,6 +776,8 @@ gemini-3.1-pro-preview-customtools:
     structured_outputs: true
     thinking: true
     url_context: true
+  # Thinking levels the model supports. Other levels are not sent.
+  thinking_levels: ["LOW", "MEDIUM", "HIGH"]
   pricing:
     input:
       - up_to_tokens: 200000
@@ -833,6 +819,8 @@ gemini-3-pro-image:
     structured_outputs: true
     thinking: true
     url_context: false
+  # Thinking levels the model supports. Other levels are not sent.
+  thinking_levels: ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
   image_generation:
     resolutions: ["1K", "2K", "4K"]
     aspect_ratios: ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]
