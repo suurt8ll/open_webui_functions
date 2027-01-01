@@ -3007,8 +3007,8 @@ class Pipe:
     def _strip_api_prefix(model_name: str) -> str:
         """
         Extract the model identifier by removing API resource prefixes.
-        e.g., "models/gemini-1.5-flash-001" -> "gemini-1.5-flash-001"
-        e.g., "publishers/google/models/gemini-1.5-pro" -> "gemini-1.5-pro"
+        e.g., "models/gemini-3.8-flash" -> "gemini-3.8-flash"
+        e.g., "publishers/google/models/gemini-3.1-pro-preview" -> "gemini-3.1-pro-preview"
         Does NOT handle the manifold pipe prefix (e.g. "gemini_manifold_google_genai.").
         """
         # Remove everything up to the last '/'

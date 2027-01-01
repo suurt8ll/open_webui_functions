@@ -1016,6 +1016,18 @@ def test_companion_admin_only_fields_empty(companion_filter_fixture):
 # endregion Test companion filter `_resolve_options`
 
 
+def test_companion_permissive_safety_settings():
+    settings = {s.category: s.threshold for s in Filter._get_permissive_safety_settings()}
+    harm, block = gemini_types.HarmCategory, gemini_types.HarmBlockThreshold
+    assert settings == {
+        harm.HARM_CATEGORY_HARASSMENT: block.OFF,
+        harm.HARM_CATEGORY_HATE_SPEECH: block.OFF,
+        harm.HARM_CATEGORY_SEXUALLY_EXPLICIT: block.OFF,
+        harm.HARM_CATEGORY_DANGEROUS_CONTENT: block.OFF,
+        harm.HARM_CATEGORY_CIVIC_INTEGRITY: block.BLOCK_NONE,
+    }
+
+
 @pytest.mark.asyncio
 async def test_companion_emits_image_search_sources_without_supports(companion_filter_fixture):
     """Image search sources link to the page containing the image, even when the response has no supports."""
@@ -1279,6 +1291,32 @@ def test_gemini_4_argon_aliases_carbon(models_yaml_config):
     assert carbon['pricing']['input'][0]['price_per_million'] == 4.0
     assert carbon['pricing']['output'][0]['price_per_million'] == 20.0
     assert carbon['pricing']['caching'][0]['price_per_million'] == 0.2
+
+
+@pytest.mark.parametrize(
+    'model_id, served_by',
+    [
+        ('gemini-3.7-flash', 'gemini-3.8-flash'),
+        ('gemini-3.5-flash', 'gemini-3.6-flash'),
+        ('gemini-3.1-flash-lite-preview', 'gemini-3.1-flash-lite'),
+        ('gemini-2.5-pro', 'gemini-3.8-flash'),
+        ('gemini-2.5-flash', 'gemini-3.5-flash-lite'),
+    ],
+)
+def test_rerouted_models_alias_the_model_that_serves_them(models_yaml_config, model_id, served_by):
+    assert models_yaml_config[model_id] == models_yaml_config[served_by]
+
+
+@pytest.mark.parametrize('model_id', ['gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-3-pro-preview'])
+def test_shut_down_models_are_removed(models_yaml_config, model_id):
+    assert model_id not in models_yaml_config
+
+
+def test_gemini_3_8_flash_standard_pricing(models_yaml_config):
+    pricing = models_yaml_config['gemini-3.8-flash']['pricing']
+    assert pricing['input'][0]['price_per_million'] == 1.5
+    assert pricing['output'][0]['price_per_million'] == 7.5
+    assert pricing['caching'][0]['price_per_million'] == 0.15
 
 
 @pytest.mark.parametrize('value', ['upscale', ' Upscale ', 'UPSCALE'])
